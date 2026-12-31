@@ -149,18 +149,19 @@
     <a class="navbar-brand" href="#">🎓 TutorIA Connect Pro</a>
     <div>
       <a href="/home">Inicio</a>
-      <a href="/" class="btn-signup">Cerrar sesión</a>
+      {% include 'salir_form.html' %}
     </div>
   </nav>
 
   <div class="container-main">
     <h1>Perfil de los Tutores</h1>
 
+    {% include 'mensajes.html' %}
     {% for tutor in tutores %}
     <div class="card-tutor">
       <h2>{{ tutor.nombre }}</h2>
       <p><strong>ID del tutor:</strong> {{ tutor.id_usuario }}</p>
-      <p><strong>Email:</strong> {{ tutor.email }}</p>
+      {% if tutor.email %}<p><strong>Email:</strong> {{ tutor.email }}</p>{% endif %}
       <p><strong>Tipo de usuario:</strong> {{ tutor.tipo_usuario }}</p>
       <p><strong>Calificación promedio:</strong> {{ tutor.calificacion_promedio }}</p>
 
@@ -190,25 +191,18 @@
         </ul>
       </div>
 
-      <a class="btn btn-primary mt-3" data-bs-toggle="collapse" href="#collapseTutories-{{ tutor.id_usuario }}" role="button" aria-expanded="false" aria-controls="collapseTutories-{{ tutor.id_usuario }}">
-        Historial de tutorías
-      </a>
-
-      <div class="collapse mt-2" id="collapseTutories-{{ tutor.id_usuario }}">
-        <ul>
-          {% for sesion in tutor.historial_tutorias %}
-            <li>
-              {{ sesion.fecha_hora }} - {{ sesion.materia }} ({{ sesion.estado }}) - Calificación: {{ sesion.calificacion_dada }}
-            </li>
-          {% endfor %}
-        </ul>
-      </div>
-
+      {% if tutor.puede_editar %}
+      <a class="btn btn-primary mt-3" href="{% url 'historial_sesiones' %}?tutor={{ tutor.id_usuario|urlencode }}">Historial de tutorías</a>
       <div class="btn-group-tutor">
         <a href="{% url 'editar_tutor' tutor.id_usuario %}" class="btn-editar">Editar</a>
-        <a href="{% url 'eliminar_tutor' tutor.id_usuario %}" class="btn-eliminar"
-            onclick="return confirm('¿Seguro que quieres eliminar este tutor?');">Eliminar</a>
+        {% if es_admin %}
+        <form method="post" action="{% url 'eliminar_tutor' tutor.id_usuario %}" class="d-inline" onsubmit="return confirm('¿Quieres eliminar este perfil?');">
+          {% csrf_token %}
+          <button type="submit" class="btn-eliminar">Eliminar</button>
+        </form>
+        {% endif %}
       </div>
+      {% endif %}
     </div>
     {% empty %}
     <p class="no-tutors">No se encontró ningún tutor.</p>

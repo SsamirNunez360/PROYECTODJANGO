@@ -133,18 +133,19 @@
     <a class="navbar-brand" href="#">🎓 TutorIA Connect Pro</a>
     <div>
       <a href="/home">Inicio</a>
-      <a href="/" class="btn-signup">Cerrar sesión</a>
+      {% include 'salir_form.html' %}
     </div>
   </nav>
 
   <div class="container-main">
     <h1>Perfil de los Estudiantes</h1>
 
+    {% include 'mensajes.html' %}
     {% for estudiante in estudiantes %}
     <div class="card-estudiante">
       <h2>{{ estudiante.nombre }}</h2>
       <p><strong>ID del estudiante:</strong> {{ estudiante.id_usuario }}</p>
-      <p><strong>Email:</strong> {{ estudiante.email }}</p>
+      {% if estudiante.email %}<p><strong>Email:</strong> {{ estudiante.email }}</p>{% endif %}
       <p><strong>Tipo de usuario:</strong> {{ estudiante.tipo_usuario }}</p>
       <p><strong>Nivel académico:</strong> {{ estudiante.nivel_academico }}</p>
 
@@ -155,25 +156,18 @@
         {% endfor %}
       </ul>
 
-      <a class="btn btn-primary" data-bs-toggle="collapse" href="#collapseTutories-{{ estudiante.id_usuario }}" role="button" aria-expanded="false" aria-controls="collapseTutories-{{ estudiante.id_usuario }}">
-        Historial de tutorías
-      </a>
-
-      <div class="collapse mt-2" id="collapseTutories-{{ estudiante.id_usuario }}">
-        <ul>
-          {% for sesion in estudiante.historial_tutorias %}
-            <li>
-              {{ sesion.fecha_hora }} - {{ sesion.materia }} ({{ sesion.estado }}) - Calificación dada: {{ sesion.calificacion_dada }}
-            </li>
-          {% endfor %}
-        </ul>
-      </div>
-
+      {% if estudiante.puede_editar %}
+      <a class="btn btn-primary mt-3" href="{% url 'historial_sesiones' %}?estudiante={{ estudiante.id_usuario|urlencode }}">Historial de tutorías</a>
       <div class="btn-group-estudiante">
         <a href="{% url 'editar_estudiante' estudiante.id_usuario %}" class="btn-editar">Editar</a>
-        <a href="{% url 'eliminar_estudiante' estudiante.id_usuario %}" class="btn-eliminar"
-            onclick="return confirm('¿Seguro que quieres eliminar este estudiante?');">Eliminar</a>
+        {% if es_admin %}
+        <form method="post" action="{% url 'eliminar_estudiante' estudiante.id_usuario %}" class="d-inline" onsubmit="return confirm('¿Quieres eliminar este perfil?');">
+          {% csrf_token %}
+          <button type="submit" class="btn-eliminar">Eliminar</button>
+        </form>
+        {% endif %}
       </div>
+      {% endif %}
     </div>
     {% empty %}
     <p class="no-students">No se encontró ningún estudiante.</p>

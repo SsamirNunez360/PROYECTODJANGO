@@ -1,133 +1,154 @@
-"""
-Comando Django para cargar usuarios desde archivos JSON a la base de datos MariaDB.
-
-Uso:
-    python manage.py cargar_usuarios_desde_json
-"""
-
 import json
-import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from django.core.management.base import BaseCommand, CommandError
-from usuarios.models import UsuarioPersonalizado
+from uuid import NAMESPACE_URL, uuid5
+
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.management.base import BaseCommand, CommandError
+from django.core.validators import validate_email
+from django.db import transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from mysite.tutorias import horarios, lista_materias
+from usuarios.models import Estudiante, Sesion, Solicitud, Tutor, UsuarioPersonalizado
 
 
 class Command(BaseCommand):
-    help = 'Carga usuarios desde archivos JSON a la base de datos MariaDB'
+    help = 'Importa perfiles y tutorías desde archivos JSON locales.'
 
     def add_arguments(self, parser):
-        parser.add_argument(
-            '--archivo',
-            type=str,
-            help='Ruta específica al archivo JSON a cargar (opcional)',
-        )
-        parser.add_argument(
-            '--clear',
-            action='store_true',
-            help='Elimina todos los usuarios existentes antes de cargar',
-        )
+        parser.add_argument('--directorio', type=Path, default=settings.BASE_DIR / 'mysite' / 'data')
+        parser.add_argument('--archivo', type=Path)
 
-    def handle(self, *args, **options):
-        if options['clear']:
-            confirm = input("¿Estás seguro de que deseas eliminar TODOS los usuarios? (s/n): ")
-            if confirm.lower() == 's':
-                UsuarioPersonalizado.objects.all().delete()
-                self.stdout.write(self.style.SUCCESS('✓ Todos los usuarios han sido eliminados.'))
-            else:
-                self.stdout.write(self.style.WARNING('Operación cancelada.'))
-                return
-
-        archivo_especifico = options.get('archivo')
-        
-        if archivo_especifico:
-            # Cargar un archivo específico
-            self.cargar_archivo_json(archivo_especifico)
-        else:
-            # Cargar archivos por defecto
-            base_dir = Path(settings.BASE_DIR)
-            data_dir = base_dir / 'mysite' / 'data'
-            
-            archivos = {
-                'estudiantes.json': 'Estudiante',
-                'tutores.json': 'Tutor',
-            }
-            
-            for nombre_archivo, tipo_usuario in archivos.items():
-                ruta = data_dir / nombre_archivo
-                if ruta.exists():
-                    self.cargar_archivo_json(str(ruta), tipo_usuario)
-                else:
-                    self.stdout.write(
-                        self.style.WARNING(f'⚠ No se encontró: {ruta}')
-                    )
-
-    def cargar_archivo_json(self, ruta_archivo, tipo_usuario=None):
-        """Carga usuarios desde un archivo JSON específico."""
+    def leer(self, archivo):
         try:
-            with open(ruta_archivo, 'r', encoding='utf-8') as f:
-                usuarios_data = json.load(f)
-        except FileNotFoundError:
-            raise CommandError(f'El archivo {ruta_archivo} no existe.')
-        except json.JSONDecodeError as e:
-            raise CommandError(f'Error al decodificar JSON en {ruta_archivo}: {e}')
+            datos = json.loads(archivo.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise CommandError(f'No se pudo leer {archivo.name}: {error}') from error
+        if not isinstance(datos, list) or any(not isinstance(fila, dict) for fila in datos):
+            raise CommandError(f'{archivo.name} debe contener una lista de registros.')
+        return datos
 
-        if not isinstance(usuarios_data, list):
-            raise CommandError(f'El archivo {ruta_archivo} debe contener una lista de usuarios.')
+    def fecha(self, valor):
+        fecha = parse_datetime(valor) if isinstance(valor, str) else None
+        if not fecha:
+            raise ValueError('fecha inválida')
+        if timezone.is_naive(fecha):
+            return timezone.make_aware(fecha)
+        return fecha
 
-        usuarios_creados = 0
-        usuarios_actualizados = 0
-        errores = 0
+    def perfil(self, fila, tipo):
+        correo = str(fila['email']).strip()
+        validate_email(correo)
+        if len(correo) > 100:
+            raise ValueError('correo demasiado largo')
+        nombre = str(fila['nombre']).split(maxsplit=1)
+        if not nombre:
+            raise ValueError('nombre vacío')
+        cuenta = UsuarioPersonalizado.objects.filter(correo__iexact=correo).first()
+        if cuenta is None:
+            cuenta = UsuarioPersonalizado.objects.create_user(
+                correo, nombre=nombre[0][:100], apellido=nombre[1][:100] if len(nombre) > 1 else '',
+                tipo=tipo,
+            )
+        if cuenta.tipo != tipo:
+            raise ValueError('el correo pertenece a una cuenta con otro tipo de usuario')
+        codigo = str(fila['id_usuario'])
+        if tipo == 'Estudiante':
+            perfil, creado = Estudiante.objects.get_or_create(usuario=cuenta, defaults={
+                'id_usuario_json': codigo, 'nivel_academico': str(fila.get('nivel_academico', ''))[:100],
+                'materias_interes': json.dumps(lista_materias(fila.get('materias_interes'))),
+            })
+            if not creado and (not perfil.id_usuario_json or perfil.id_usuario_json == f'E-U{cuenta.pk}'):
+                perfil.id_usuario_json = codigo
+                perfil.save(update_fields=['id_usuario_json'])
+        else:
+            disponibilidad = horarios(json.dumps(fila.get('disponibilidad', {})))
+            promedio = Decimal(str(fila.get('calificacion_promedio') or 0))
+            if not promedio.is_finite() or not 0 <= promedio <= 5:
+                raise ValueError('calificación promedio inválida')
+            perfil, creado = Tutor.objects.get_or_create(usuario=cuenta, defaults={
+                'id_tutor_json': codigo, 'disponibilidad': json.dumps(disponibilidad),
+                'materias_especialidad': json.dumps(lista_materias(fila.get('materias_especialidad'))),
+                'calificacion_promedio': promedio,
+            })
+            if not creado:
+                cambios = []
+                if not perfil.id_tutor_json or perfil.id_tutor_json == f'T-U{cuenta.pk}':
+                    perfil.id_tutor_json = codigo
+                    cambios.append('id_tutor_json')
+                if disponibilidad and not horarios(perfil.disponibilidad):
+                    perfil.disponibilidad = json.dumps(disponibilidad)
+                    cambios.append('disponibilidad')
+                if cambios:
+                    perfil.save(update_fields=cambios)
 
-        for usuario_dict in usuarios_data:
-            try:
-                email = usuario_dict.get('email') or usuario_dict.get('correo')
-                nombre = usuario_dict.get('nombre', 'Desconocido')
-                apellido = usuario_dict.get('apellido', '')
-                password = usuario_dict.get('password') or usuario_dict.get('contrasenia', '12345678')
-                tipo = tipo_usuario or usuario_dict.get('tipo', 'Estudiante')
+    def tutoria(self, fila, archivo):
+        estudiante = Estudiante.objects.get(id_usuario_json=fila['id_estudiante'])
+        materia = str(fila['materia']).strip()
+        if not materia or len(materia) > 100:
+            raise ValueError('materia inválida')
+        if archivo == 'sesiones':
+            tutor = Tutor.objects.get(id_tutor_json=fila['id_tutor'])
+            fecha = self.fecha(fila['fecha_hora'])
+            calificacion = fila.get('calificacion_dada')
+            if calificacion and not 1 <= int(calificacion) <= 5:
+                raise ValueError('calificación inválida')
+            codigo = str(fila['id_sesion'])
+            # Los códigos del JSON no son globales cuando se importan distintos archivos.
+            anterior = Sesion.objects.filter(id_sesion_json=codigo).first()
+            if anterior and anterior.estudiante_id == estudiante.pk and anterior.tutor_id == tutor.pk and anterior.fecha_hora == fecha:
+                return
+            if anterior:
+                codigo = uuid5(NAMESPACE_URL, f'{codigo}:{estudiante.pk}:{tutor.pk}:{fecha.isoformat()}').hex
+            Sesion.objects.get_or_create(id_sesion_json=codigo, defaults={
+                'estudiante': estudiante, 'tutor': tutor, 'materia': materia, 'fecha_hora': fecha,
+                'estado': fila.get('estado') or 'Confirmada', 'calificacion_dada': int(calificacion) if calificacion else None,
+                'comentarios': fila.get('comentarios'),
+            })
+        else:
+            fecha = self.fecha(fila['fecha_hora_preferida'])
+            if Solicitud.objects.filter(estudiante=estudiante, materia=materia, fecha_hora_preferida=fecha).exists():
+                return
+            if Sesion.objects.filter(estudiante=estudiante, materia=materia, fecha_hora=fecha).exists():
+                return
+            codigo = uuid5(NAMESPACE_URL, f'solicitud:{estudiante.pk}:{materia}:{fecha.isoformat()}').hex
+            Solicitud.objects.get_or_create(id_solicitud_json=codigo, defaults={
+                'estudiante': estudiante, 'materia': materia,
+                'fecha_hora_preferida': fecha, 'estado': fila.get('estado') or 'Pendiente',
+            })
 
-                if not email:
-                    self.stdout.write(
-                        self.style.WARNING(f'⚠ Usuario sin email ignorado: {nombre}')
-                    )
+    @transaction.atomic
+    def handle(self, *args, **options):
+        tipos = {'estudiantes': 'Estudiante', 'tutores': 'Tutor', 'sesiones': None, 'solicitudes': None}
+        if options['archivo']:
+            archivos = [options['archivo']]
+        else:
+            archivos = [options['directorio'] / f'{nombre}.json' for nombre in tipos]
+            archivos = [archivo for archivo in archivos if archivo.is_file()]
+        if not archivos:
+            raise CommandError('No se encontraron archivos JSON. Indica --directorio o --archivo.')
+        total = 0
+        omitidos = 0
+        for archivo in archivos:
+            nombre = archivo.stem
+            if nombre not in tipos:
+                raise CommandError('Usa estudiantes.json, tutores.json, sesiones.json o solicitudes.json.')
+            for indice, fila in enumerate(self.leer(archivo), start=1):
+                try:
+                    if tipos[nombre]:
+                        self.perfil(fila, tipos[nombre])
+                    else:
+                        self.tutoria(fila, nombre)
+                except (Estudiante.DoesNotExist, Tutor.DoesNotExist):
+                    omitidos += 1
+                    self.stderr.write(self.style.WARNING(
+                        f'{archivo.name}, registro {indice}: falta el perfil asociado.'
+                    ))
                     continue
-
-                # Intentar obtener o crear el usuario
-                usuario, created = UsuarioPersonalizado.objects.get_or_create(
-                    email=email,
-                    defaults={
-                        'nombre': nombre,
-                        'apellido': apellido,
-                        'tipo': tipo,
-                        'is_active': True,
-                    }
-                )
-
-                # Actualizar o establecer la contraseña
-                if created or not usuario.password:
-                    usuario.set_password(password)
-                    usuario.save()
-                    usuarios_creados += 1
-                    self.stdout.write(
-                        self.style.SUCCESS(f'✓ Creado: {nombre} ({email})')
-                    )
-                else:
-                    usuarios_actualizados += 1
-                    self.stdout.write(
-                        self.style.WARNING(f'→ Existía: {nombre} ({email})')
-                    )
-
-            except Exception as e:
-                errores += 1
-                self.stdout.write(
-                    self.style.ERROR(f'✗ Error cargando {usuario_dict.get("email")}: {e}')
-                )
-
-        # Resumen
-        self.stdout.write('\n' + '='*50)
-        self.stdout.write(self.style.SUCCESS(f'✓ Creados: {usuarios_creados}'))
-        self.stdout.write(self.style.WARNING(f'→ Actualizados: {usuarios_actualizados}'))
-        if errores > 0:
-            self.stdout.write(self.style.ERROR(f'✗ Errores: {errores}'))
-        self.stdout.write('='*50)
+                except (KeyError, ValueError, ValidationError, InvalidOperation) as error:
+                    raise CommandError(f'{archivo.name}, registro {indice}: {error}') from error
+                total += 1
+        self.stdout.write(self.style.SUCCESS(f'Registros procesados: {total}. Omitidos por falta de perfil: {omitidos}.'))

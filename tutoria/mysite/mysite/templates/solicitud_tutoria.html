@@ -99,22 +99,25 @@
             <h1 class="text-center">Solicitar Tutoría</h1>
             <p class="text-center text-muted">Completa el formulario para agendar una tutoría.</p>
             
+            {% include 'mensajes.html' %}
             <form action="{% url 'solicitud_tutoria' %}" method="post" class="mt-4">
                 {% csrf_token %}
                 
+                {% if es_admin %}
                 <div class="mb-3">
                     <label for="id_estudiante" class="form-label">ID del Estudiante</label>
-                    <input type="text" class="form-control" id="id_estudiante" name="id_estudiante" required>
+                    <input type="text" class="form-control" id="id_estudiante" name="id_estudiante" value="{{ valores.id_estudiante }}" required>
                 </div>
 
+                {% endif %}
                 <div class="mb-3">
                     <label for="materia" class="form-label">Materia</label>
-                    <input type="text" class="form-control" id="materia" name="materia" required>
+                    <input type="text" class="form-control" id="materia" name="materia" value="{{ valores.materia }}" required>
                 </div>
 
                 <div class="mb-3">
                     <label for="fecha_hora" class="form-label">Fecha y Hora Preferida</label>
-                    <input type="datetime-local" class="form-control" id="fecha_hora" name="fecha_hora_preferida" required>
+                    <input type="datetime-local" class="form-control" id="fecha_hora" name="fecha_hora_preferida" value="{{ valores.fecha_hora_preferida }}" required>
                 </div>
 
                 <button type="submit" class="btn btn-search mt-3">Enviar Solicitud</button>

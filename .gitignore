@@ -1,0 +1,13 @@
+/venv/
+/.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-*
+*.log
+.env
+.env.*
+/tutoria/mysite/staticfiles/
+/tutoria/mysite/data/
+/tutoria/mysite/mysite/data/
+/tutoria/mysite/=5.2

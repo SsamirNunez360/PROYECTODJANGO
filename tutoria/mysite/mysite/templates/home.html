@@ -151,17 +151,18 @@
                 <div>
                     <a href="/historial_sesiones">Historial sesiones</a>
                     <a href="/ver_solicitudes">Ver solicitudes</a>
-                    <a href="/solicitud_tutoria">Solicitar tutoria</a>
-                    <a href="/registrar_estudiante">Registrar estudiante</a>
+                    {% if es_admin or user.tipo == "Estudiante" %}<a href="{% url 'solicitud_tutoria' %}">Solicitar tutoría</a>{% endif %}
+                    {% if es_admin %}<a href="{% url 'registrar_estudiante' %}">Registrar estudiante</a>{% endif %}
                     <a href="/estudiantes_perfil">Ver estudiantes</a>
                     <a href="/tutores_perfil">Ver tutores</a>
-                    <a href="/" class="btn-signup">Cerrar sesión</a>
+                    {% include 'salir_form.html' %}
                 </div>
             </div>
         </div>
     </nav>
 
     <div class="container">
+        {% include 'mensajes.html' %}
         <div class="hero">
             <div class="row align-items-center">
                 <div class="col-md-6">
@@ -173,10 +174,7 @@
                             <input type="text" class="form-control" name="subject" placeholder="Asignatura">
                         </div>
                         <div class="col-md-6">
-                            <input type="text" class="form-control" name="level" placeholder="Nivel">
-                        </div>
-                        <div class="col-md-6">
-                            <input type="text" class="form-control" name="date" placeholder="dd/mm/aaaa">
+                            <input type="date" class="form-control" name="date" aria-label="Fecha de disponibilidad">
                         </div>
                         <div class="col-md-12 mt-2">
                             <button type="submit" class="btn-search">Buscar</button>

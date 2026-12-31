@@ -101,23 +101,37 @@
             <h1 class="text-center">Registrar Nuevo Estudiante</h1>
             <p class="text-center text-muted">Completa el formulario para añadir un nuevo estudiante a la plataforma.</p>
             
+            {% include 'mensajes.html' %}
             <form action="{% url 'registrar_estudiante' %}" method="post" class="mt-4">
                 {% csrf_token %}
                 <div class="mb-3">
                     <label for="nombre" class="form-label">Nombre y apellido</label>
-                    <input type="text" class="form-control" id="nombre" name="nombre" required>
+                    <input type="text" class="form-control" id="nombre" name="nombre" value="{{ valores.nombre }}" required>
+                </div>
+
+                <div class="mb-3">
+                    <label for="apellido" class="form-label">Apellido</label>
+                    <input type="text" class="form-control" id="apellido" name="apellido" value="{{ valores.apellido }}" required>
                 </div>
                 <div class="mb-3">
                     <label for="email" class="form-label">Correo electrónico</label>
-                    <input type="email" class="form-control" id="email" name="email" required>
+                    <input type="email" class="form-control" id="email" name="email" value="{{ valores.email }}" required>
                 </div>
                 <div class="mb-3">
                     <label for="nivel_academico" class="form-label">Nivel académico</label>
-                    <input type="text" class="form-control" id="nivel_academico" name="nivel_academico" required>
+                    <input type="text" class="form-control" id="nivel_academico" name="nivel_academico" value="{{ valores.nivel_academico }}" required>
                 </div>
                 <div class="mb-3">
                     <label for="materias_interes" class="form-label">Materias de interés (separadas por coma)</label>
-                    <input type="text" class="form-control" id="materias_interes" name="materias_interes" required>
+                    <input type="text" class="form-control" id="materias_interes" name="materias_interes" value="{{ valores.materias_interes }}" required>
+                </div>
+                <div class="mb-3">
+                    <label for="contrasena" class="form-label">Contraseña inicial</label>
+                    <input type="password" class="form-control" id="contrasena" name="contrasena" minlength="8" required>
+                </div>
+                <div class="mb-3">
+                    <label for="contrasena_confirm" class="form-label">Confirmar contraseña</label>
+                    <input type="password" class="form-control" id="contrasena_confirm" name="contrasena_confirm" minlength="8" required>
                 </div>
                 <button type="submit" class="btn btn-search mt-3">Registrar Estudiante</button>
             </form>

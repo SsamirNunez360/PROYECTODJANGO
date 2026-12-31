@@ -1,114 +1,133 @@
+from django.contrib.auth.models import AbstractBaseUser, BaseUserManager
 from django.db import models
-from django.contrib.auth.models import BaseUserManager
-from django.contrib.auth.hashers import make_password, check_password
 from django.utils import timezone
 
+
 class MiUserManager(BaseUserManager):
-    """Manager personalizado para la autenticación por correo."""
     def get_by_natural_key(self, correo):
-        return self.get(correo=correo)
+        try:
+            return self.get(correo=correo)
+        except self.model.DoesNotExist:
+            try:
+                return self.get(correo__iexact=correo)
+            except self.model.MultipleObjectsReturned as error:
+                raise self.model.DoesNotExist from error
 
     def create_user(self, correo, password=None, **extra_fields):
         if not correo:
-            raise ValueError('El correo debe ser proporcionado.')
-            
-        correo = self.normalize_email(correo)
-        
-        # Valores predeterminados para campos de la BD (asumiendo '0' como False)
-        extra_fields.setdefault('is_staff_db', '0')
-        extra_fields.setdefault('is_superuser_db', '0')
-        extra_fields.setdefault('is_active_db', '1')
+            raise ValueError('El correo es obligatorio.')
+        usuario = self.model(correo=self.normalize_email(correo.strip()).lower(), **extra_fields)
+        usuario.set_password(password)
+        usuario.save(using=self._db)
+        return usuario
 
-        # Crea el usuario usando los campos de la BD
-        user = self.model(correo=correo, **extra_fields)
-        
-        if password:
-            user.password = make_password(password)  # Hashear contraseña
-            
-        user.save(using=self._db)
-        return user
-        
     def create_superuser(self, correo, password=None, **extra_fields):
-        # Aseguramos que los campos de la BD se establezcan como True ('1')
+        extra_fields.setdefault('tipo', 'Admin')
         extra_fields.setdefault('is_staff_db', '1')
         extra_fields.setdefault('is_superuser_db', '1')
-        extra_fields.setdefault('is_active_db', '1')
-        
-        if extra_fields.get('is_staff_db') not in ('1', 'True'):
-            raise ValueError('Superuser debe tener is_staff_db=1.')
-        if extra_fields.get('is_superuser_db') not in ('1', 'True'):
-            raise ValueError('Superuser debe tener is_superuser_db=1.')
-            
-        # Creamos el usuario, el cual usará los extra_fields para los campos _db
+        if not password or not all(
+            str(extra_fields[field]) in ('1', 'True')
+            for field in ('is_staff_db', 'is_superuser_db')
+        ):
+            raise ValueError('Un superusuario requiere contraseña y permisos de administración.')
         return self.create_user(correo, password, **extra_fields)
 
 
-class UsuarioPersonalizado(models.Model):
-    # Campos mapeados EXACTAMENTE a tu tabla tbl_Usuarios
+class UsuarioPersonalizado(AbstractBaseUser):
     idUsuario = models.AutoField(primary_key=True, db_column='idUsuario')
-    correo = models.EmailField(unique=True, db_column='correo', max_length=100)
+    correo = models.EmailField(unique=True, max_length=100)
     password = models.CharField(max_length=128, db_column='password')
-    nombre = models.CharField(max_length=100, db_column='nombre')
-    apellido = models.CharField(max_length=100, db_column='apellido')
-    tipo = models.CharField(max_length=100, db_column='tipo')
-    is_superuser = models.CharField(max_length=100, db_column='is_superuser', default='0')
-    is_staff = models.CharField(max_length=100, db_column='is_staff', default='0')
-    is_active = models.CharField(max_length=100, db_column='is_active', default='1')
-    last_login = models.CharField(max_length=100, db_column='last_login', null=True, blank=True)
-    date_joined = models.DateTimeField(db_column='date_joined', null=True, blank=True) 
-    
-    # --- Configuración de autenticación (NO usamos AbstractBaseUser para evitar conflictos)
+    nombre = models.CharField(max_length=100)
+    apellido = models.CharField(max_length=100)
+    tipo = models.CharField(max_length=100)
+    is_superuser_db = models.CharField(max_length=100, db_column='is_superuser', default='0')
+    is_staff_db = models.CharField(max_length=100, db_column='is_staff', default='0')
+    is_active_db = models.CharField(max_length=100, db_column='is_active', default='1')
+    date_joined = models.DateTimeField(default=timezone.now, null=True, blank=True)
+
     USERNAME_FIELD = 'correo'
-    REQUIRED_FIELDS = ['nombre', 'apellido', 'tipo']
-    
+    REQUIRED_FIELDS = ['nombre', 'apellido']
     objects = MiUserManager()
 
     class Meta:
         db_table = 'tbl_Usuarios'
-        managed = False
-        
+
     def __str__(self):
-        return f"{self.nombre} {self.apellido} ({self.correo})"
-
-    # ----------------------------------------------------
-    # Mapeo de Propiedades: Convierte los CharField de la BD a Booleanos para Django
-    # ----------------------------------------------------
-    @property
-    def is_staff_bool(self):
-        """Convierte el campo is_staff a booleano."""
-        return self.is_staff in ('1', 'True')
+        return f'{self.nombre} {self.apellido} ({self.correo})'
 
     @property
-    def is_active_bool(self):
-        """Convierte el campo is_active a booleano."""
-        return self.is_active in ('1', 'True')
-        
-    @property
-    def is_superuser_bool(self):
-        """Convierte el campo is_superuser a booleano."""
-        return self.is_superuser in ('1', 'True')
-        
-    # ----------------------------------------------------
-    # Lógica de Verificación de Contraseña
-    # ----------------------------------------------------
-    def check_password(self, raw_password):
-        """
-        Verifica la contraseña usando el sistema de hashing de Django.
-        """
-        return check_password(raw_password, self.password)
-    
-    def set_password(self, raw_password):
-        """
-        Hashea y guarda la contraseña.
-        """
-        self.password = make_password(raw_password)
-        self.save(update_fields=['password'])
+    def is_active(self):
+        return str(self.is_active_db) in ('1', 'True')
 
-    # ----------------------------------------------------
-    # Métodos de Permisos
-    # ----------------------------------------------------
+    @property
+    def is_staff(self):
+        return str(self.is_staff_db) in ('1', 'True')
+
+    @property
+    def is_superuser(self):
+        return str(self.is_superuser_db) in ('1', 'True')
+
     def has_perm(self, perm, obj=None):
-        return self.is_superuser # Un superusuario tiene todos los permisos
+        return self.is_active and self.is_superuser
 
     def has_module_perms(self, app_label):
-        return self.is_superuser
+        return self.is_active and self.is_superuser
+
+
+class Estudiante(models.Model):
+    idEstudiante = models.AutoField(primary_key=True, db_column='idEstudiante')
+    usuario = models.OneToOneField(UsuarioPersonalizado, on_delete=models.CASCADE, db_column='idUsuario')
+    id_usuario_json = models.CharField(max_length=100, null=True, blank=True)
+    nivel_academico = models.CharField(max_length=100, blank=True, default='')
+    materias_interes = models.TextField(default='[]')
+
+    class Meta:
+        db_table = 'tbl_Estudiantes'
+
+    @property
+    def codigo(self):
+        return self.id_usuario_json or f'E{self.pk:03d}'
+
+
+class Tutor(models.Model):
+    idTutor = models.AutoField(primary_key=True, db_column='idTutor')
+    usuario = models.OneToOneField(UsuarioPersonalizado, on_delete=models.CASCADE, db_column='idUsuario')
+    id_tutor_json = models.CharField(max_length=100, null=True, blank=True)
+    materias_especialidad = models.TextField(default='[]')
+    disponibilidad = models.TextField(default='{}')
+    calificacion_promedio = models.DecimalField(max_digits=3, decimal_places=2, default=0)
+
+    class Meta:
+        db_table = 'tbl_Tutores'
+
+    @property
+    def codigo(self):
+        return self.id_tutor_json or f'T{self.pk:03d}'
+
+
+class Solicitud(models.Model):
+    idSolicitud = models.AutoField(primary_key=True, db_column='idSolicitud')
+    id_solicitud_json = models.CharField(max_length=40, unique=True)
+    estudiante = models.ForeignKey(Estudiante, on_delete=models.PROTECT, db_column='idEstudiante')
+    materia = models.CharField(max_length=100)
+    fecha_hora_preferida = models.DateTimeField(null=True)
+    estado = models.CharField(max_length=20, default='Pendiente')
+    fecha_creacion = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = 'tbl_Solicitudes'
+
+
+class Sesion(models.Model):
+    idSesion = models.AutoField(primary_key=True, db_column='idSesion')
+    id_sesion_json = models.CharField(max_length=40, unique=True)
+    estudiante = models.ForeignKey(Estudiante, on_delete=models.PROTECT, db_column='idEstudiante', null=True)
+    tutor = models.ForeignKey(Tutor, on_delete=models.PROTECT, db_column='idTutor', null=True)
+    materia = models.CharField(max_length=100)
+    fecha_hora = models.DateTimeField(null=True)
+    estado = models.CharField(max_length=20, default='Confirmada')
+    calificacion_dada = models.PositiveSmallIntegerField(null=True, blank=True)
+    comentarios = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tbl_Sesiones'

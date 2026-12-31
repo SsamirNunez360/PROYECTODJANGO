@@ -88,25 +88,25 @@
 <body>
 
   <h2>Crear cuenta</h2>
+  {% include 'mensajes.html' %}
 
   <form method="post" action="/registrar/" class="form-box">
     {% csrf_token %}
 
     <label for="nombre">Nombre *</label>
-    <input id="nombre" name="nombre" type="text" required minlength="2" maxlength="100">
+    <input id="nombre" name="nombre" value="{{ valores.nombre }}" type="text" required minlength="2" maxlength="100">
 
     <label for="apellido">Apellido *</label>
-    <input id="apellido" name="apellido" type="text" required minlength="2" maxlength="100">
+    <input id="apellido" name="apellido" value="{{ valores.apellido }}" type="text" required minlength="2" maxlength="100">
 
     <label for="correo">Correo *</label>
-    <input id="correo" name="correo" type="email" required maxlength="100">
+    <input id="correo" name="correo" value="{{ valores.correo }}" type="email" required maxlength="100">
 
     <label for="tipo">Tipo *</label>
     <select id="tipo" name="tipo" required>
       <option value="">-- Selecciona --</option>
-      <option value="Estudiante">Estudiante</option>
-      <option value="Tutor">Tutor</option>
-      <option value="Admin">Administrador</option>
+      <option value="Estudiante" {% if valores.tipo == "Estudiante" %}selected{% endif %}>Estudiante</option>
+      <option value="Tutor" {% if valores.tipo == "Tutor" %}selected{% endif %}>Tutor</option>
     </select>
 
     <label for="contrasena">Contraseña *</label>

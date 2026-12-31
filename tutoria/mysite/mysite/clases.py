@@ -353,7 +353,7 @@ class GrafoAsignacion:
 class PlataformaTutorias:
     """
     Clase principal que orquesta todas las operaciones y estructuras de datos.
-    Modificada para usar un único archivo datos.json.
+    La consola conserva sus datos en cuatro archivos JSON locales.
     """
     def __init__(self):
         self.diccionario_estudiantes = {} 
@@ -449,6 +449,7 @@ class PlataformaTutorias:
     def _guardar_datos(self):
         """Guarda todos los datos en los archivos JSON individuales."""
         try:
+            os.makedirs("data", exist_ok=True)
             # Guardar estudiantes
             with open(self.ARCHIVO_DATOS_ESTUDIANTES, 'w') as f:
                 json.dump([est.to_dict() for est in self.diccionario_estudiantes.values()], f, indent=4)
@@ -611,38 +612,7 @@ class PlataformaTutorias:
             return False
 
     def iniciar_sesion(self, email, password):
-        """
-        Inicia sesión utilizando la tabla tbl_Usuarios de la base de datos.
-        Autentica el usuario verificando correo y contraseña hasheada.
-        
-        Args:
-            email (str): Correo electrónico del usuario
-            password (str): Contraseña en texto plano
-            
-        Returns:
-            UsuarioPersonalizado o None si las credenciales son inválidas
-        """
-        from usuarios.models import UsuarioPersonalizado
-        from django.contrib.auth.hashers import check_password
-        
-        try:
-            # Buscar usuario por correo
-            usuario = UsuarioPersonalizado.objects.get(correo=email)
-            
-            # Verificar contraseña
-            if check_password(password, usuario.password):
-                print(f"✓ Sesión iniciada para: {usuario.correo}")
-                return usuario
-            else:
-                print(f"✗ Contraseña incorrecta para: {email}")
-                return None
-                
-        except UsuarioPersonalizado.DoesNotExist:
-            print(f"✗ Usuario no encontrado: {email}")
-            return None
-        except Exception as e:
-            print(f"✗ Error al iniciar sesión: {str(e)}")
-            return None
+        return authenticate(correo=email.strip() if email else '', password=password)
 
     def eliminar_estudiante(self, id_estudiante):
         """
@@ -908,101 +878,6 @@ class PlataformaTutorias:
         print("\n--- Listado de Estudiantes ---")
         for est in self.diccionario_estudiantes.values():
             print(est)
-
-    def registrar_usuario_bd(self, correo, contrasena, nombre, apellido, tipo='Estudiante'):
-        """
-        Registra un nuevo usuario directamente en tbl_Usuarios de la base de datos
-        usando SQL raw query para evitar conflictos de Django ORM.
-        
-        Args:
-            correo (str): Correo electrónico (único).
-            contrasena (str): Contraseña en texto plano (será hasheada).
-            nombre (str): Nombre del usuario.
-            apellido (str): Apellido del usuario.
-            tipo (str): Tipo de usuario ('Estudiante', 'Tutor', 'Admin'). Por defecto 'Estudiante'.
-        
-        Returns:
-            tuple: (bool, dict) donde:
-                - bool: True si el registro fue exitoso, False en caso contrario.
-                - dict: Información del usuario registrado o mensaje de error.
-        """
-        import re
-        from django.contrib.auth.hashers import make_password
-        from django.db import connection
-        
-        try:
-            # 1. Validar correo
-            patron_email = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
-            if not re.match(patron_email, correo):
-                return False, {'error': 'El correo electrónico no tiene un formato válido.'}
-            
-            # 2. Validar nombre
-            nombre = nombre.strip()
-            if not nombre or len(nombre) < 2:
-                return False, {'error': 'El nombre debe tener al menos 2 caracteres.'}
-            if len(nombre) > 100:
-                return False, {'error': 'El nombre no puede exceder 100 caracteres.'}
-            patron_nombre = r'^[a-zA-ZáéíóúÁÉÍÓÚñÑ\s\-]+$'
-            if not re.match(patron_nombre, nombre):
-                return False, {'error': 'El nombre contiene caracteres inválidos.'}
-            
-            # 3. Validar apellido
-            apellido = apellido.strip()
-            if not apellido or len(apellido) < 2:
-                return False, {'error': 'El apellido debe tener al menos 2 caracteres.'}
-            if len(apellido) > 100:
-                return False, {'error': 'El apellido no puede exceder 100 caracteres.'}
-            patron_apellido = r'^[a-zA-ZáéíóúÁÉÍÓÚñÑ\s\-]+$'
-            if not re.match(patron_apellido, apellido):
-                return False, {'error': 'El apellido contiene caracteres inválidos.'}
-            
-            # 4. Validar contraseña
-            if not contrasena or len(contrasena) < 8:
-                return False, {'error': 'La contraseña debe tener al menos 8 caracteres.'}
-            if len(contrasena) > 128:
-                return False, {'error': 'La contraseña no puede exceder 128 caracteres.'}
-            
-            # 5. Validar tipo de usuario
-            tipos_permitidos = ['Estudiante', 'Tutor', 'Admin', 'Administrador']
-            if tipo not in tipos_permitidos:
-                return False, {'error': f'El tipo de usuario debe ser uno de: {", ".join(tipos_permitidos)}'}
-            
-            # 6. Hashear contraseña
-            contrasena_hasheada = make_password(contrasena)
-            
-            # 7. Verificar que el correo no exista usando SQL raw
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT COUNT(*) FROM tbl_Usuarios WHERE correo = %s", [correo])
-                if cursor.fetchone()[0] > 0:
-                    return False, {'error': 'El correo electrónico ya está registrado en el sistema.'}
-                
-                # 8. Insertar nuevo usuario usando SQL raw
-                cursor.execute(
-                    """INSERT INTO tbl_Usuarios (correo, password, nombre, apellido, tipo, is_active, is_staff, is_superuser)
-                    VALUES (%s, %s, %s, %s, %s, '1', '0', '0')""",
-                    [correo, contrasena_hasheada, nombre, apellido, tipo]
-                )
-                
-                # 9. Obtener el ID del usuario recién creado
-                cursor.execute("SELECT idUsuario FROM tbl_Usuarios WHERE correo = %s", [correo])
-                id_usuario = cursor.fetchone()[0]
-            
-            # 10. Retornar información del usuario registrado
-            resultado = {
-                'idUsuario': id_usuario,
-                'correo': correo,
-                'nombre': nombre,
-                'apellido': apellido,
-                'tipo': tipo,
-                'is_active': '1',
-            }
-            
-            print(f"✓ Usuario '{correo}' registrado exitosamente en la BD con ID {id_usuario}")
-            return True, resultado
-        
-        except Exception as e:
-            print(f"✗ Error al registrar usuario: {str(e)}")
-            return False, {'error': f'Error al registrar usuario: {str(e)}'}
 
     def listar_tutores(self):
         """Muestra un listado de todos los tutores registrados."""

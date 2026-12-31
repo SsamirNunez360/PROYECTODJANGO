@@ -106,11 +106,15 @@
   <div class="container-main">
     <h1>Editar Estudiante</h1>
 
+    {% include 'mensajes.html' %}
     <form action="{% url 'editar_estudiante' estudiante.id_usuario %}" method="POST">
       {% csrf_token %}
 
       <label for="nombre">Nombre:</label>
-      <input type="text" id="nombre" name="nombre" value="{{ estudiante.nombre }}" required />
+      <input type="text" id="nombre" name="nombre" value="{{ estudiante.nombres }}" required />
+
+      <label for="apellido">Apellido</label>
+      <input id="apellido" name="apellido" type="text" value="{{ estudiante.apellido }}" />
 
       <label for="email">Email:</label>
       <input type="email" id="email" name="email" value="{{ estudiante.email }}" required />

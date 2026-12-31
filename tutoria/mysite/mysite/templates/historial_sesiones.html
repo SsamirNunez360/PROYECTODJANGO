@@ -77,12 +77,13 @@
             <a href="/estudiantes_perfil">Ver estudiantes</a>
             <a href="/tutores_perfil">Ver tutores</a>
             <a href="{% url 'home' %}">Inicio</a>
-            <a href="/" class="btn-signup">Cerrar sesión</a>
+            {% include 'salir_form.html' %}
         </div>
     </nav>
 
     <div class="container-main">
         <h1>Historial de Sesiones</h1>
+        {% include 'mensajes.html' %}
         
         <div class="row mb-4">
             <div class="col-md-6">
@@ -138,7 +139,7 @@
             <div class="mt-3 d-flex justify-content-between align-items-center">
                 <small class="text-muted">ID Sesión: {{ sesion.id_sesion }}</small>
                 
-                {% if sesion.estado == 'Confirmada' %}
+                {% if sesion.estado == 'Confirmada' and sesion.puede_completar %}
                 <form action="{% url 'completar_sesion' %}" method="post" class="d-inline">
                     {% csrf_token %} <input type="hidden" name="id_sesion" value="{{ sesion.id_sesion }}">
                     <div class="input-group">
@@ -159,60 +160,5 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script>
-        function completarSesion(idSesion) {
-            // Pedir al usuario que ingrese una calificación
-            let calificacion = prompt("Por favor, califica la sesión (1-5):");
-            
-            // Validar la entrada del usuario
-            if (calificacion === null) {
-                alert("Operación cancelada.");
-                return;
-            }
-            calificacion = parseInt(calificacion);
-            
-            if (isNaN(calificacion) || calificacion < 1 || calificacion > 5) {
-                alert("Calificación no válida. Por favor, ingresa un número del 1 al 5.");
-                return;
-            }
-
-            // Preparar los datos para la solicitud
-            const datos = {
-                id_sesion: idSesion,
-                calificacion_dada: calificacion,
-                estado: "Completada"
-            };
-
-            // Enviar los datos al servidor (backend)
-            fetch('/api/sesiones/completar', { // <-- ¡IMPORTANTE! Reemplaza esta URL con la de tu endpoint
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    // Si tu API requiere autenticación, incluye tu token aquí
-                    // 'Authorization': 'Bearer TU_TOKEN_AQUI'
-                },
-                body: JSON.stringify(datos)
-            })
-            .then(response => {
-                if (!response.ok) {
-                    throw new Error('La respuesta del servidor no fue exitosa.');
-                }
-                return response.json();
-            })
-            .then(data => {
-                // Manejar la respuesta del servidor
-                if (data.success) {
-                    alert("La sesión se ha completado exitosamente.");
-                    window.location.reload(); // Recargar la página para ver el cambio
-                } else {
-                    alert("Hubo un error al completar la sesión: " + (data.message || 'Error desconocido.'));
-                }
-            })
-            .catch(error => {
-                console.error('Error al completar la sesión:', error);
-                alert("Ocurrió un error de conexión o en el servidor.");
-            });
-        }
-    </script>
 </body>
 </html>

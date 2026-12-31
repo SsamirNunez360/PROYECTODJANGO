@@ -1,966 +1,459 @@
-import os
 import json
-import re
-import unicodedata
-from django.urls import reverse
-from django.conf import settings
+from datetime import datetime, time, timedelta
+from functools import wraps
+from uuid import uuid4
+
+from django import forms
 from django.contrib import messages
-from django.http import HttpResponse
-from django.shortcuts import render
-from django.shortcuts import redirect
-from django.views.decorators.csrf import csrf_exempt
-from datetime import datetime
-from django.utils.timezone import now
-from pathlib import Path
-from django.contrib.auth import authenticate
-from django.http import JsonResponse
-from django.views.decorators.http import require_POST
+from django.contrib.auth import authenticate, login as auth_login, logout
+from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied
+from django.db import IntegrityError, transaction
+from django.db.models import ProtectedError, Q
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+from django.views.decorators.http import require_http_methods, require_POST
+
+from usuarios.models import Estudiante, Sesion, Solicitud, Tutor, UsuarioPersonalizado
+
+from .forms import CalificacionForm, PerfilForm, RegistroForm, SolicitudForm
+from .tutorias import asignar_solicitud, horarios, lista_materias, normalizar
 
 
+def es_admin(usuario):
+    return usuario.is_superuser or usuario.is_staff
 
 
-from .clases import (
-    SesionTutoria,
-    Usuario,
-    Estudiante,
-    Tutor,
-    Cola,
-    ArbolBinarioBusqueda,
-    PlataformaTutorias,
-)
+def solo_admin(vista):
+    @login_required
+    @wraps(vista)
+    def protegida(request, *args, **kwargs):
+        if not es_admin(request.user):
+            raise PermissionDenied
+        return vista(request, *args, **kwargs)
+    return protegida
+
+
+def identificar_perfil(modelo, codigo, prefijo, campo):
+    perfiles = modelo.objects.select_related('usuario')
+    perfil = perfiles.filter(**{campo: codigo}).order_by('pk').first()
+    if perfil is None and codigo.startswith(prefijo):
+        numero = codigo[1:]
+        if numero.isascii() and numero.isdecimal() and len(numero) <= 10:
+            perfil = perfiles.filter(pk=int(numero)).first()
+    return perfil
+
+
+def datos_perfil(perfil, usuario):
+    cuenta = perfil.usuario
+    puede_editar = es_admin(usuario) or cuenta.pk == usuario.pk
+    datos = {
+        'id_usuario': perfil.codigo,
+        'nombre': f'{cuenta.nombre} {cuenta.apellido}'.strip(),
+        'nombres': cuenta.nombre,
+        'apellido': cuenta.apellido,
+        'email': cuenta.correo if puede_editar else '',
+        'tipo_usuario': cuenta.tipo,
+        'puede_editar': puede_editar,
+    }
+    if isinstance(perfil, Estudiante):
+        datos.update(
+            nivel_academico=perfil.nivel_academico,
+            materias_interes=lista_materias(perfil.materias_interes),
+        )
+    else:
+        datos.update(
+            materias_especialidad=lista_materias(perfil.materias_especialidad),
+            disponibilidad=horarios(perfil.disponibilidad),
+            calificacion_promedio=perfil.calificacion_promedio,
+        )
+    return datos
+
+
+def mostrar_errores(request, formulario):
+    for errores in formulario.errors.values():
+        for error in errores:
+            messages.error(request, error)
 
 
 def index(request):
-    #resp = lista.obtener()
-    return render(request,"index.html")
-    #return HttpResponse("Hola mundo")
-    #return render(request,"index.html",{"lista":lista.obtener()})
+    return render(request, 'index.html')
 
+
+@require_http_methods(['GET', 'POST'])
 def login(request):
-    return render(request,"login.html")
-
-
-def iniciar(request):
-    if request.method == "POST":
-        email = request.POST.get("email")
-        password = request.POST.get("password")
-
-        plataforma = PlataformaTutorias()
-        usuario = plataforma.iniciar_sesion(email, password)
-
-        # Si no coincide o no existe
-        if usuario is None:
-            messages.error(request, "Credenciales incorrectas")
-            return render(request, "login.html")
-
-        # Guardar datos del usuario en sesión
-        request.session["user_email"] = usuario.correo
-        request.session["user_id"] = str(usuario.idUsuario)
-        request.session["user_type"] = usuario.tipo
-        request.session["user_name"] = usuario.nombre
-
-        # Redirigir a home (página principal después del login)
-        messages.success(request, f"¡Bienvenido!")
-        return redirect("home")
-
-    # GET → mostrar login
-    return render(request, "login.html")
-
-
-
-def registrar_estudiante(request):
-    import MySQLdb
-    import json
-    
-    if request.method == 'POST':
-        nombre = request.POST.get('nombre')
-        email = request.POST.get('email')
-        nivel = request.POST.get('nivel_academico')
-        materias = request.POST.getlist('materias_interes')
-        
-        try:
-            conn = MySQLdb.connect(host='localhost', user='admin', passwd='123', db='db_Tutoria')
-            cursor = conn.cursor()
-            
-            # Crear usuario en tbl_Usuarios
-            from usuarios.models import UsuarioPersonalizado
-            usuario = UsuarioPersonalizado.objects.create_user(
-                email=email,
-                password='123456',  # Contraseña por defecto
-                tipo='Estudiante'
-            )
-            
-            # Insertar en tbl_Estudiantes
-            materias_json = json.dumps(materias, ensure_ascii=False)
-            cursor.execute(
-                """INSERT INTO tbl_Estudiantes (idUsuario, nivel_academico, materias_interes)
-                VALUES (%s, %s, %s)""",
-                (usuario.idUsuario, nivel, materias_json)
-            )
-            conn.commit()
-            cursor.close()
-            conn.close()
-            
-            from django.contrib import messages
-            messages.success(request, f"Estudiante {nombre} registrado correctamente.")
-            return redirect('estudiantes_perfil')
-            
-        except Exception as e:
-            print(f"Error al registrar estudiante: {e}")
-            from django.contrib import messages
-            messages.error(request, f"Error al registrar: {str(e)}")
-            return render(request, 'registrar_estudiante.html')
-
-    return render(request, 'registrar_estudiante.html')
-
-
-def editar_estudiante(request, id_estudiante):
-    import MySQLdb
-    import json
-    from django.contrib import messages
-    
-    try:
-        idEstudiante = int(id_estudiante.replace('E', '')) if id_estudiante else None
-    except:
-        idEstudiante = None
-    
-    try:
-        conn = MySQLdb.connect(host='localhost', user='admin', passwd='123', db='db_Tutoria')
-        cursor = conn.cursor()
-        
-        # Obtener estudiante y sus datos
-        cursor.execute(
-            """SELECT e.idEstudiante, e.idUsuario, e.nivel_academico, e.materias_interes, u.correo
-            FROM tbl_Estudiantes e
-            JOIN tbl_Usuarios u ON e.idUsuario = u.idUsuario
-            WHERE e.idEstudiante = %s""",
-            (idEstudiante,)
-        )
-        
-        row = cursor.fetchone()
-        if not row:
-            cursor.close()
-            conn.close()
-            messages.error(request, "Estudiante no encontrado.")
-            return redirect('estudiantes_perfil')
-        
-        idEstudianteDB, idUsuario, nivel_actual, materias_json, email_actual = row
-        
-        if request.method == 'POST':
-            nombre = request.POST.get('nombre')
-            email = request.POST.get('email')
-            nivel = request.POST.get('nivel_academico')
-            materias = request.POST.getlist('materias_interes')
-            
-            # Actualizar usuario en tbl_Usuarios
-            cursor.execute(
-                """UPDATE tbl_Usuarios SET correo = %s WHERE idUsuario = %s""",
-                (email, idUsuario)
-            )
-            
-            # Actualizar estudiante en tbl_Estudiantes
-            materias_json_new = json.dumps(materias, ensure_ascii=False)
-            cursor.execute(
-                """UPDATE tbl_Estudiantes SET nivel_academico = %s, materias_interes = %s
-                WHERE idEstudiante = %s""",
-                (nivel, materias_json_new, idEstudianteDB)
-            )
-            
-            conn.commit()
-            cursor.close()
-            conn.close()
-            
-            messages.success(request, "Estudiante actualizado correctamente.")
-            return redirect('estudiantes_perfil')
-        
-        # Parsear materias JSON para mostrar en formulario
-        try:
-            materias_lista = json.loads(materias_json) if materias_json else []
-        except:
-            materias_lista = []
-        
-        estudiante = {
-            'id_usuario': f"E{idEstudianteDB:03d}",
-            'nombre': 'N/A',  # El nombre está en tbl_Usuarios
-            'email': email_actual,
-            'nivel_academico': nivel_actual,
-            'materias_interes': materias_lista
-        }
-        
-        cursor.close()
-        conn.close()
-        
-    except Exception as e:
-        print(f"Error al editar estudiante: {e}")
-        messages.error(request, f"Error: {str(e)}")
-        return redirect('estudiantes_perfil')
-
-    return render(request, 'editar_estudiante.html', {'estudiante': estudiante})
-
-
-def eliminar_estudiante(request, id_estudiante):
-    import MySQLdb
-    from django.contrib import messages
-    
-    try:
-        idEstudiante = int(id_estudiante.replace('E', '')) if id_estudiante else None
-    except:
-        idEstudiante = None
-    
-    try:
-        conn = MySQLdb.connect(host='localhost', user='admin', passwd='123', db='db_Tutoria')
-        cursor = conn.cursor()
-        
-        # Obtener idUsuario antes de eliminar
-        cursor.execute("SELECT idUsuario FROM tbl_Estudiantes WHERE idEstudiante = %s", (idEstudiante,))
-        row = cursor.fetchone()
-        
-        if not row:
-            cursor.close()
-            conn.close()
-            messages.error(request, "Estudiante no encontrado.")
-            return redirect('estudiantes_perfil')
-        
-        idUsuario = row[0]
-        
-        # Eliminar estudiante (CASCADE elimina historial automáticamente)
-        cursor.execute("DELETE FROM tbl_Estudiantes WHERE idEstudiante = %s", (idEstudiante,))
-        
-        # Opcionalmente eliminar usuario también
-        cursor.execute("DELETE FROM tbl_Usuarios WHERE idUsuario = %s", (idUsuario,))
-        
-        conn.commit()
-        cursor.close()
-        conn.close()
-        
-        messages.success(request, "Estudiante eliminado correctamente.")
-        
-    except Exception as e:
-        print(f"Error al eliminar estudiante: {e}")
-        messages.error(request, f"Error al eliminar: {str(e)}")
-    
-    return redirect('estudiantes_perfil')
-
-
-
-
-def solicitar_tutoria(request):
-    if request.method == 'POST':
-        import MySQLdb
-        
-        # Obtener datos del formulario
-        id_estudiante = request.POST.get('id_estudiante')
-        materia = request.POST.get('materia')
-        fecha_hora_raw = request.POST.get('fecha_hora_preferida')
-        
-        # Convertir el estudiante de E001 a 1
-        try:
-            idEstudiante = int(id_estudiante.replace('E', '')) if id_estudiante else None
-        except:
-            idEstudiante = None
-        
-        # Obtener y formatear la fecha
-        try:
-            fecha_hora_obj = datetime.strptime(fecha_hora_raw, "%Y-%m-%dT%H:%M")
-            fecha_hora_str = fecha_hora_obj.strftime("%Y-%m-%d %H:%M")
-        except ValueError:
-            fecha_hora_str = fecha_hora_raw.replace("T", " ")
-        
-        # Guardar en la BD
-        try:
-            conn = MySQLdb.connect(host='localhost', user='admin', passwd='123', db='db_Tutoria')
-            cursor = conn.cursor()
-            
-            # Verificar que el estudiante existe
-            cursor.execute("SELECT idEstudiante FROM tbl_Estudiantes WHERE idEstudiante = %s", (idEstudiante,))
-            if not cursor.fetchone():
-                cursor.close()
-                conn.close()
-                return render(request, 'solicitud_tutoria.html', {'error': 'Estudiante no encontrado'})
-            
-            # Generar ID único para la solicitud
-            id_solicitud_json = f"SOL_{id_estudiante}_{materia.replace(' ', '_')}"
-            
-            # Insertar solicitud en BD
-            cursor.execute(
-                """INSERT INTO tbl_Solicitudes 
-                (id_solicitud_json, idEstudiante, materia, fecha_hora_preferida, estado, fecha_creacion)
-                VALUES (%s, %s, %s, %s, %s, NOW())""",
-                (id_solicitud_json, idEstudiante, materia, fecha_hora_str, 'Pendiente')
-            )
-            conn.commit()
-            cursor.close()
-            conn.close()
-            
-        except Exception as e:
-            print(f"Error al guardar solicitud: {e}")
-            return render(request, 'solicitud_tutoria.html', {'error': str(e)})
-
+    if request.user.is_authenticated:
         return redirect('home')
-
-    return render(request, 'solicitud_tutoria.html')
-
-
-
-def listar_solicitudes(request):
-    import MySQLdb
-    
-    try:
-        conn = MySQLdb.connect(host='localhost', user='admin', passwd='123', db='db_Tutoria')
-        cursor = conn.cursor()
-        
-        # Obtener solicitudes de la BD con información del estudiante
-        cursor.execute(
-            """SELECT s.idSolicitud, s.id_solicitud_json, s.idEstudiante, 
-                      CONCAT('E', LPAD(s.idEstudiante, 3, '0')) as id_estudiante,
-                      s.materia, s.fecha_hora_preferida, s.estado, s.fecha_creacion
-               FROM tbl_Solicitudes s
-               ORDER BY s.fecha_creacion DESC"""
-        )
-        
-        rows = cursor.fetchall()
-        solicitudes = []
-        
-        for row in rows:
-            solicitudes.append({
-                'idSolicitud': row[0],
-                'id_solicitud_json': row[1],
-                'idEstudiante': row[2],
-                'id_estudiante': row[3],
-                'materia': row[4],
-                'fecha_hora_preferida': row[5],
-                'estado': row[6],
-                'fecha_creacion': row[7]
-            })
-        
-        cursor.close()
-        conn.close()
-        
-    except Exception as e:
-        print(f"Error al obtener solicitudes: {e}")
-        solicitudes = []
-
-    return render(request, 'ver_solicitudes.html', {'solicitudes': solicitudes})
-
-# En tu archivo views.py
-
-
-def asignar_tutoria_manual(request):
-    """
-    Procesa una solicitud específica, busca un tutor compatible
-    y crea una nueva sesión de tutoría.
-    """
     if request.method == 'POST':
-        plataforma = PlataformaTutorias()
-
-        # Obtener los datos de la solicitud desde el formulario
-        id_estudiante = request.POST.get('id_estudiante')
-        materia_solicitada = request.POST.get('materia')
-        fecha_hora_preferida = request.POST.get('fecha_hora_preferida')
-        
-        # Normalizar la materia para una búsqueda insensible a mayúsculas y tildes
-        materia_normalizada = normalize(materia_solicitada)
-        
-        # --- AÑADE ESTAS LÍNEAS DE DEPURACIÓN AQUÍ ---
-        print("\n--- DEPURACIÓN DE ASIGNACIÓN ---")
-        print(f"Solicitud: {id_estudiante}, Materia: '{materia_solicitada}', Fecha/Hora: '{fecha_hora_preferida}'")
-        print(f"Materia normalizada para búsqueda: '{materia_normalizada}'")
-
-        mejor_tutor = None
-        tutores_posibles = []
-
-        # Itera sobre cada tutor para verificar los criterios
-        for tutor in plataforma.diccionario_tutores.values():
-            
-            # --- AGREGAMOS IMPRESIONES PARA CADA TUTOR ---
-            materias_del_tutor_normalizadas = [normalize(m) for m in tutor.materias_especialidad]
-            disponibilidad_tutor = tutor.disponibilidad.get(fecha_hora_preferida)
-
-            print(f"\nRevisando tutor: {tutor.nombre}")
-            print(f"Materias del tutor: {materias_del_tutor_normalizadas}")
-            print(f"Disponibilidad para '{fecha_hora_preferida}': '{disponibilidad_tutor}'")
-            
-            # Condición para ver si el tutor es un posible candidato
-            if materia_normalizada in materias_del_tutor_normalizadas and disponibilidad_tutor == 'libre':
-                print(f"Tutor {tutor.nombre} CUMPLE con los criterios.")
-                tutores_posibles.append(tutor)
-            else:
-                print(f"Tutor {tutor.nombre} NO CUMPLE con los criterios.")
-        
-        print("\n------------------------------")
-        print(f"Tutores posibles encontrados: {tutores_posibles}")
-        # --- FIN DE LAS LÍNEAS DE DEPURACIÓN ---
-        
-        # 2. Si se encuentra un tutor, se asigna (simplificamos tomando el primero)
-        if tutores_posibles:
-            mejor_tutor = tutores_posibles[0]
-            
-            # 3. Crear una nueva sesión de tutoría
-            id_sesion = plataforma.generar_id_sesion()
-            nueva_sesion = SesionTutoria(
-                id_sesion=id_sesion,
-                id_estudiante=id_estudiante,
-                id_tutor=mejor_tutor.id_usuario,
-                materia=materia_solicitada,
-                fecha_hora=fecha_hora_preferida,
-                estado="Confirmada"
-            )
-
-            # 4. Actualizar las estructuras de datos de la plataforma
-            plataforma.historial_general_sesiones.append(nueva_sesion)
-            estudiante = plataforma.diccionario_estudiantes.get(id_estudiante)
-            estudiante.agregar_a_historial(nueva_sesion)
-            mejor_tutor.actualizar_disponibilidad(fecha_hora_preferida, 'ocupado')
-            
-            # 5. Eliminar la solicitud de la cola (y del archivo JSON)
-            solicitudes_pendientes = plataforma.cola_solicitudes.to_list()
-            solicitudes_actualizadas = [
-                s for s in solicitudes_pendientes 
-                if not (s['id_estudiante'] == id_estudiante and
-                        s['materia'] == materia_solicitada and
-                        s['fecha_hora_preferida'] == fecha_hora_preferida)
-            ]
-            plataforma.cola_solicitudes.items = solicitudes_actualizadas
-
-            # 6. Guardar todos los cambios en los archivos JSON
-            plataforma._guardar_datos()
-            messages.success(request, f"Tutoría asignada con éxito al tutor {mejor_tutor.nombre}.")
-        else:
-            messages.error(request, "No se pudo encontrar un tutor disponible para esta solicitud.")
-
-        return redirect('listar_solicitudes')
-
-    return redirect('listar_solicitudes')
+        usuario = authenticate(
+            request, correo=request.POST.get('email', '').strip(),
+            password=request.POST.get('password', ''),
+        )
+        if usuario:
+            auth_login(request, usuario)
+            messages.success(request, '¡Bienvenido!')
+            return redirect('home')
+        messages.error(request, 'Credenciales incorrectas.')
+    return render(request, 'login.html')
 
 
-def asignar_tutorias_automaticamente(request):
-    plataforma = PlataformaTutorias()
-    
-    # 1. Construir el grafo de asignación
-    for solicitud in plataforma.cola_solicitudes.to_list():
-        materia_normalizada = normalize(solicitud['materia'])
-        fecha_hora_preferida = solicitud['fecha_hora_preferida']
-        
-        # Nodo de la solicitud
-        nodo_solicitud = f"solicitud_{solicitud['id_estudiante']}_{materia_normalizada}_{fecha_hora_preferida}"
-        plataforma.grafo_asignacion.agregar_nodo(nodo_solicitud)
-        
-        # Nodos de horario
-        nodo_horario = f"horario_{fecha_hora_preferida}"
-        plataforma.grafo_asignacion.agregar_nodo(nodo_horario)
-        plataforma.grafo_asignacion.agregar_arista(nodo_solicitud, nodo_horario)
-
-        # Buscar tutores que enseñen la materia y estén libres
-        for tutor in plataforma.diccionario_tutores.values():
-            materias_tutor_normalizadas = [normalize(m) for m in tutor.materias_especialidad]
-            
-            if materia_normalizada in materias_tutor_normalizadas and tutor.disponibilidad.get(fecha_hora_preferida) == 'libre':
-                # Nodo del tutor
-                nodo_tutor = f"tutor_{tutor.id_usuario}"
-                plataforma.grafo_asignacion.agregar_arista(nodo_horario, nodo_tutor)
-                
-    mensajes_exito = 0
-    mensajes_error = 0
-    solicitudes_a_eliminar = []
-
-    # 2. Iterar sobre las solicitudes para encontrar la asignación óptima
-    for solicitud in plataforma.cola_solicitudes.to_list():
-        materia_normalizada = normalize(solicitud['materia'])
-        fecha_hora_preferida = solicitud['fecha_hora_preferida']
-        
-        nodo_solicitud = f"solicitud_{solicitud['id_estudiante']}_{materia_normalizada}_{fecha_hora_preferida}"
-        
-        # Buscar tutores compatibles usando el grafo
-        tutor_encontrado = None
-        for tutor in plataforma.diccionario_tutores.values():
-            materias_tutor_normalizadas = [normalize(m) for m in tutor.materias_especialidad]
-            
-            if materia_normalizada in materias_tutor_normalizadas and tutor.disponibilidad.get(fecha_hora_preferida) == 'libre':
-                ruta, distancia = plataforma.grafo_asignacion.encontrar_camino_optimo(nodo_solicitud, f"tutor_{tutor.id_usuario}")
-                if ruta:
-                    tutor_encontrado = tutor
-                    break # Se encontró un tutor, se asigna y se pasa a la siguiente solicitud
-
-        if tutor_encontrado:
-            # Asignar la tutoría
-            id_sesion = plataforma.generar_id_sesion()
-            nueva_sesion = SesionTutoria(
-                id_sesion=id_sesion,
-                id_estudiante=solicitud['id_estudiante'],
-                id_tutor=tutor_encontrado.id_usuario,
-                materia=solicitud['materia'],
-                fecha_hora=fecha_hora_preferida,
-                estado="Confirmada"
-            )
-            plataforma.historial_general_sesiones.append(nueva_sesion)
-            estudiante = plataforma.diccionario_estudiantes.get(solicitud['id_estudiante'])
-            estudiante.agregar_a_historial(nueva_sesion)
-            tutor_encontrado.actualizar_disponibilidad(fecha_hora_preferida, 'ocupado')
-            solicitudes_a_eliminar.append(solicitud)
-            mensajes_exito += 1
-        else:
-            mensajes_error += 1
-            
-    # Eliminar las solicitudes que ya fueron asignadas
-    solicitudes_pendientes = [s for s in plataforma.cola_solicitudes.to_list() if s not in solicitudes_a_eliminar]
-    plataforma.cola_solicitudes.items = solicitudes_pendientes
-
-    # Guardar los cambios
-    plataforma._guardar_datos()
-
-    if mensajes_exito > 0:
-        messages.success(request, f"{mensajes_exito} tutorías asignadas automáticamente con éxito.")
-    if mensajes_error > 0:
-        messages.error(request, f"No se pudo encontrar tutor para {mensajes_error} solicitudes.")
-
-    return redirect('listar_solicitudes')
+@login_required
+@require_POST
+def salir(request):
+    logout(request)
+    return redirect('index')
 
 
-
+@login_required
 def home(request):
-    return render(request,"home.html")
+    return render(request, 'home.html', {'es_admin': es_admin(request.user)})
 
 
-def normalize(text):
-    # Convierte a minúsculas y elimina tildes
-    text = text.lower()
-    return ''.join(c for c in unicodedata.normalize('NFD', text) if unicodedata.category(c) != 'Mn')
+def procesar_registro(request, plantilla, tipo_fijo=None):
+    datos = None
+    if request.method == 'POST':
+        datos = request.POST.copy()
+        if tipo_fijo:
+            datos['tipo'] = tipo_fijo
+            datos['correo'] = datos.get('email', '')
+        formulario = RegistroForm(datos)
+        if formulario.is_valid():
+            campos = formulario.cleaned_data
+            nivel = datos.get('nivel_academico', '').strip()
+            if len(nivel) > 100:
+                messages.error(request, 'El nivel académico no puede exceder 100 caracteres.')
+            else:
+                try:
+                    with transaction.atomic():
+                        usuario = UsuarioPersonalizado.objects.create_user(
+                            campos['correo'], campos['contrasena'], nombre=campos['nombre'],
+                            apellido=campos['apellido'], tipo=campos['tipo'],
+                        )
+                        if campos['tipo'] == 'Estudiante':
+                            Estudiante.objects.create(
+                                usuario=usuario, id_usuario_json=f'E-U{usuario.pk}', nivel_academico=nivel,
+                                materias_interes=json.dumps(lista_materias(datos.getlist('materias_interes'))),
+                            )
+                        else:
+                            Tutor.objects.create(usuario=usuario, id_tutor_json=f'T-U{usuario.pk}')
+                except IntegrityError:
+                    messages.error(request, 'No se pudo guardar la cuenta. Comprueba si el correo ya existe.')
+                else:
+                    messages.success(request, 'Usuario registrado correctamente.')
+                    return redirect('estudiantes_perfil' if tipo_fijo else 'login')
+        else:
+            mostrar_errores(request, formulario)
+    valores = {
+        campo: (datos.get(campo, '') if datos is not None else '')
+        for campo in ('correo', 'email', 'nombre', 'apellido', 'tipo', 'nivel_academico', 'materias_interes')
+    }
+    return render(request, plantilla, {'valores': valores})
 
+
+@require_http_methods(['GET', 'POST'])
+def registrar(request):
+    return procesar_registro(request, 'registro.html')
+
+
+@solo_admin
+@require_http_methods(['GET', 'POST'])
+def registrar_estudiante(request):
+    return procesar_registro(request, 'registrar_estudiante.html', 'Estudiante')
+
+
+@login_required
 def tutores_perfil(request):
-    # Mostrar tutores desde la tabla tbl_Tutores en la BD
-    subject = request.GET.get('subject', '').strip()
-    normalized_subject = normalize(subject)
-
-    from django.db import connection
+    materia = normalizar(request.GET.get('subject', ''))
+    fecha = request.GET.get('date', '').strip()
+    if fecha:
+        try:
+            fecha = datetime.strptime(fecha, '%Y-%m-%d').date().isoformat()
+        except ValueError:
+            messages.error(request, 'Introduce una fecha válida.')
+            fecha = ''
+    reservas = {}
+    if fecha:
+        dia = datetime.fromisoformat(fecha).date()
+        inicio_dia = timezone.make_aware(datetime.combine(dia, time.min))
+        fin_dia = timezone.make_aware(datetime.combine(dia + timedelta(days=1), time.min))
+        for tutor_id, inicio in Sesion.objects.filter(
+            fecha_hora__gte=inicio_dia, fecha_hora__lt=fin_dia, estado__in=('Confirmada', 'Completada'),
+            tutor__isnull=False,
+        ).values_list('tutor_id', 'fecha_hora'):
+            reservas.setdefault(tutor_id, set()).add(timezone.localtime(inicio).strftime('%Y-%m-%d %H:%M'))
 
     tutores = []
-    with connection.cursor() as cursor:
-        cursor.execute("""
-            SELECT t.idTutor, t.id_tutor_json, u.nombre, u.apellido, u.correo, u.tipo, t.materias_especialidad
-            FROM tbl_Tutores t
-            JOIN tbl_Usuarios u ON t.idUsuario = u.idUsuario
-            ORDER BY t.idTutor
-        """)
-        rows = cursor.fetchall()
-
-    for row in rows:
-        idTutor, id_tutor_json, nombre, apellido, correo, tipo_usuario, materias_raw = row
-        # materias_especialidad puede ser JSON texto o una cadena; normalizar a lista
-        materias_list = []
-        try:
-            if materias_raw:
-                materias_list = json.loads(materias_raw)
-                # Si viene como una sola cadena con comas, convertir a lista
-                if isinstance(materias_list, str):
-                    materias_list = [m.strip() for m in materias_list.split(',') if m.strip()]
-        except Exception:
-            # Fallback: intentar separar por comas
-            if materias_raw and isinstance(materias_raw, str):
-                materias_list = [m.strip() for m in materias_raw.split(',') if m.strip()]
-
-        tutor_obj = {
-            'id_usuario': id_tutor_json if id_tutor_json else f"T{idTutor:03d}",
-            'nombre': f"{nombre} {apellido}".strip(),
-            'email': correo,
-            'tipo_usuario': tipo_usuario,
-            'materias_especialidad': materias_list,
-        }
-
-        tutores.append(tutor_obj)
-
-    # Filtrar por materia si se proporcionó
-    if normalized_subject:
-        tutores_filtrados = []
-        for tutor in tutores:
-            materias_norm = [normalize(m) for m in tutor.get('materias_especialidad', [])]
-            if normalized_subject in materias_norm:
-                tutores_filtrados.append(tutor)
-    else:
-        tutores_filtrados = tutores
-
-    return render(request, 'tutores_perfil.html', {'tutores': tutores_filtrados, 'subject': subject})
-
-def estudiantes_perfil(request):
-    # Mostrar estudiantes desde la tabla tbl_Estudiantes en la BD
-    subject = request.GET.get('subject', '').strip()
-    normalized_subject = normalize(subject)
-
-    from django.db import connection
-
-    estudiantes = []
-    with connection.cursor() as cursor:
-        cursor.execute("""
-            SELECT e.idEstudiante, e.id_usuario_json, u.nombre, u.apellido, u.correo, u.tipo, e.nivel_academico, e.materias_interes
-            FROM tbl_Estudiantes e
-            JOIN tbl_Usuarios u ON e.idUsuario = u.idUsuario
-            ORDER BY e.idEstudiante
-        """)
-        rows = cursor.fetchall()
-
-    for row in rows:
-        idEst, id_usuario_json, nombre, apellido, correo, tipo_usuario, nivel_academico, materias_raw = row
-        # materias_interes puede ser JSON texto o una cadena; normalizar a lista
-        materias_list = []
-        try:
-            if materias_raw:
-                materias_list = json.loads(materias_raw)
-                # Si viene como una sola cadena con comas, convertir a lista
-                if isinstance(materias_list, str):
-                    materias_list = [m.strip() for m in materias_list.split(',') if m.strip()]
-        except Exception:
-            # Fallback: intentar separar por comas
-            if materias_raw and isinstance(materias_raw, str):
-                materias_list = [m.strip() for m in materias_raw.split(',') if m.strip()]
-
-        estudiante_obj = {
-            'id_usuario': id_usuario_json if id_usuario_json else f"E{idEst:03d}",
-            'nombre': f"{nombre} {apellido}".strip(),
-            'email': correo,
-            'tipo_usuario': tipo_usuario,
-            'nivel_academico': nivel_academico,
-            'materias_interes': materias_list,
-        }
-
-        estudiantes.append(estudiante_obj)
-
-    # Filtrar por materia si se proporcionó
-    if normalized_subject:
-        estudiantes_filtrados = []
-        for estudiante in estudiantes:
-            materias_norm = [normalize(m) for m in estudiante.get('materias_interes', [])]
-            if normalized_subject in materias_norm:
-                estudiantes_filtrados.append(estudiante)
-    else:
-        estudiantes_filtrados = estudiantes
-
-    return render(request, 'estudiantes_perfil.html', {
-        'estudiantes': estudiantes_filtrados,
-        'subject': subject
+    for perfil in Tutor.objects.select_related('usuario').order_by('pk'):
+        tutor = datos_perfil(perfil, request.user)
+        for hora in reservas.get(perfil.pk, ()):
+            tutor['disponibilidad'][hora] = 'ocupado'
+        if materia and materia not in map(normalizar, tutor['materias_especialidad']):
+            continue
+        if fecha and not any(
+            hora.startswith(fecha + ' ') and estado == 'libre'
+            for hora, estado in tutor['disponibilidad'].items()
+        ):
+            continue
+        tutores.append(tutor)
+    return render(request, 'tutores_perfil.html', {
+        'tutores': tutores, 'subject': request.GET.get('subject', ''), 'es_admin': es_admin(request.user),
     })
 
 
-
-  
-
-
-def registrar(request):
-    """
-    Vista para registrar un nuevo usuario en tbl_Usuarios.
-    GET: muestra el formulario de registro.
-    POST: procesa el registro del usuario.
-    """
-    if request.method == 'POST':
-        correo = request.POST.get('correo', '').strip()
-        contrasena = request.POST.get('contrasena', '').strip()
-        contrasena_confirm = request.POST.get('contrasena_confirm', '').strip()
-        nombre = request.POST.get('nombre', '').strip()
-        apellido = request.POST.get('apellido', '').strip()
-        tipo = request.POST.get('tipo', 'Estudiante').strip()
-        
-        # Validar que las contraseñas coincidan
-        if contrasena != contrasena_confirm:
-            messages.error(request, "Las contraseñas no coinciden.")
-            return render(request, 'registro.html', {
-                'correo': correo,
-                'nombre': nombre,
-                'apellido': apellido,
-                'tipo': tipo,
-            })
-        
-        # Registrar usuario en la BD usando PlataformaTutorias
-        plataforma = PlataformaTutorias()
-        exito, resultado = plataforma.registrar_usuario_bd(
-            correo=correo,
-            contrasena=contrasena,
-            nombre=nombre,
-            apellido=apellido,
-            tipo=tipo
-        )
-        
-        if exito:
-            messages.success(request, f"¡Usuario registrado exitosamente! Tu correo es: {resultado['correo']}")
-            return redirect('login')  # Redirigir al login
-        else:
-            messages.error(request, f"Error en el registro: {resultado['error']}")
-            return render(request, 'registro.html', {
-                'correo': correo,
-                'nombre': nombre,
-                'apellido': apellido,
-                'tipo': tipo,
-            })
-    
-    # GET: mostrar formulario
-    tipos_usuario = ['Estudiante', 'Tutor', 'Admin']
-    return render(request, 'registro.html', {'tipos_usuario': tipos_usuario})
-    
-
-def menu_principal(request):
-    return render(request, 'menu.html')
+@login_required
+def estudiantes_perfil(request):
+    subject = request.GET.get('subject', '').strip()
+    materia = normalizar(subject)
+    perfiles = Estudiante.objects.select_related('usuario').order_by('pk')
+    if not es_admin(request.user):
+        perfiles = perfiles.filter(usuario=request.user)
+    estudiantes = [datos_perfil(perfil, request.user) for perfil in perfiles]
+    return render(request, 'estudiantes_perfil.html', {
+        'estudiantes': [
+            estudiante for estudiante in estudiantes
+            if not materia or materia in map(normalizar, estudiante['materias_interes'])
+        ],
+        'subject': subject, 'es_admin': es_admin(request.user),
+    })
 
 
-
-def registrar_estudiante_get(request):
-    return render(request, 'registrar_estudiante.html')
-
-def listar_estudiante(request):
-    return render(request, 'listar_estudiante.html')
-
-def registrar_tutor(request):
-    """
-    Vista que maneja el registro de un nuevo tutor.
-    """
-    if request.method == 'POST':
-        # Extraer los datos del formulario
-        nombre = request.POST.get('nombre')
-        email = request.POST.get('email')
-        materias_especialidad_str = request.POST.get('materias_especialidad')
-        
-        # Procesar las materias de especialidad (separar por coma)
-        materias_especialidad = [m.strip() for m in materias_especialidad_str.split(',')]
-        
-        plataforma = PlataformaTutorias() 
-        if plataforma.registrar_tutor(nombre, email, materias_especialidad):
-             messages.success(request, '¡Tutor registrado exitosamente!')
-             return redirect(reverse('home')) # Redirige a la página principal
-        else:
-            messages.error(request, 'Error al registrar el tutor. El correo electrónico ya existe.')
-            return render(request, 'registrar_tutor.html')
-
-    # Si la solicitud es GET, simplemente muestra el formulario
-    return render(request, 'registrar_tutor.html')
-
-
-def editar_tutor(request, id_tutor):
-    ruta_archivo = os.path.join(settings.BASE_DIR, 'mysite', 'data', 'tutores.json')
-
-    try:
-        with open(ruta_archivo, 'r', encoding='utf-8') as f:
-            tutores = json.load(f)
-    except FileNotFoundError:
-        messages.error(request, "No se encontró el archivo de tutores.")
-        return redirect('tutores_perfil')
-
-    tutor = next((t for t in tutores if t['id_usuario'] == id_tutor), None)
-    if not tutor:
-        messages.error(request, "Tutor no encontrado.")
-        return redirect('tutores_perfil')
+def editar_perfil(request, perfil, plantilla, tipo, destino):
+    if perfil is None:
+        messages.error(request, 'Perfil no encontrado.')
+        return redirect(destino)
+    if not es_admin(request.user) and perfil.usuario_id != request.user.pk:
+        raise PermissionDenied
 
     if request.method == 'POST':
-        tutor['nombre'] = request.POST.get('nombre')
-        tutor['email'] = request.POST.get('email')
-        materias_str = request.POST.get('materias_especialidad')
-        materias_list = request.POST.getlist('materias')
-        tutor['materias_especialidad'] = [m.strip() for m in materias_list if m.strip()]
-
-
-        with open(ruta_archivo, 'w', encoding='utf-8') as f:
-            json.dump(tutores, f, indent=4, ensure_ascii=False)
-
-        messages.success(request, "Tutor actualizado correctamente.")
-        return redirect('tutores_perfil')
-
-    return render(request, 'editar_tutor.html', {'tutor': tutor})
-
-
-def eliminar_tutor(request, id_tutor):
-    ruta_archivo = os.path.join(settings.BASE_DIR, 'mysite', 'data', 'tutores.json')
-
-    try:
-        with open(ruta_archivo, 'r', encoding='utf-8') as f:
-            tutores = json.load(f)
-    except FileNotFoundError:
-        tutores = []
-
-    nuevos_tutores = [t for t in tutores if t['id_usuario'] != id_tutor]
-
-    with open(ruta_archivo, 'w', encoding='utf-8') as f:
-        json.dump(nuevos_tutores, f, indent=4, ensure_ascii=False)
-
-    messages.success(request, "Tutor eliminado correctamente.")
-    return redirect('tutores_perfil')
-
-
-
-def ver_perfil(request):
-    return render(request, 'ver_perfil.html')
-
-def listar_estudiantes(request):
-    return render(request, 'listar_estudiantes.html')
-
-def listar_tutores(request):
-    return render(request, 'listar_tutores.html')
-
-def actualizar_usuario(request):
-    return render(request, 'actualizar_usuario.html')
-
-def eliminar_usuario(request):
-    return render(request, 'eliminar_usuario.html')
-
-'''
-def solicitar_tutoria(request):
-    return render(request, 'solicitud_tutoria.html')
-
-def listar_solicitudes(request):
-    return render(request, 'listar_solicitudes.html')
-'''
-
-def asignar_tutoria(request):
-    return render(request, 'asignar_tutoria.html')
-
-def completar_sesion(request):
-    return render(request, 'completar_sesion.html')
-
-
-
-
-
-def historial_sesiones(request):
-    # Leer sesiones desde la tabla tbl_Sesiones en la BD
-    from django.db import connection
-    
-    # Obtener parámetros de filtrado
-    materia_filtro = request.GET.get('materia', '').strip().lower()
-    estudiante_filtro = request.GET.get('estudiante', '').strip().lower()
-    tutor_filtro = request.GET.get('tutor', '').strip().lower()
-
-    try:
-        sesiones = []
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT s.idSesion, s.id_sesion_json, s.idEstudiante, s.idTutor, s.materia, s.fecha_hora, s.estado, s.calificacion_dada, s.comentarios,
-                       e.idEstudiante as est_id
-                FROM tbl_Sesiones s
-                LEFT JOIN tbl_Estudiantes e ON s.idEstudiante = e.idEstudiante
-                ORDER BY s.fecha_hora DESC
-            """)
-            rows = cursor.fetchall()
-
-        sesiones_procesadas = []
-        for row in rows:
-            idSesion, id_sesion_json, idEstudiante, idTutor, materia, fecha_hora, estado, calificacion_dada, comentarios, est_id = row
-            
-            # Construir objeto sesión compatible con template
-            sesion = {
-                'idSesion': idSesion,
-                'id_sesion': id_sesion_json,
-                'id_estudiante': f"E{idEstudiante:03d}" if idEstudiante else '',
-                'id_tutor': f"T{idTutor:03d}" if idTutor else '',
-                'materia': materia or '',
-                'fecha_hora': fecha_hora.strftime("%Y-%m-%d %H:%M") if fecha_hora else '',
-                'estado': estado or 'Pendiente',
-                'calificacion_dada': calificacion_dada or 0,
-                'comentarios': comentarios or ''
-            }
-            
-            # Aplicar filtros
-            cumple_materia = not materia_filtro or materia_filtro in (sesion['materia'] or '').lower()
-            cumple_estudiante = not estudiante_filtro or estudiante_filtro in (sesion['id_estudiante'] or '').lower()
-            cumple_tutor = not tutor_filtro or tutor_filtro in (sesion['id_tutor'] or '').lower()
-            
-            if cumple_materia and cumple_estudiante and cumple_tutor:
-                # Formatear fecha
-                try:
-                    if sesion['fecha_hora']:
-                        fecha_obj = datetime.strptime(sesion['fecha_hora'], "%Y-%m-%d %H:%M")
-                        sesion['fecha_formateada'] = fecha_obj.strftime("%d/%m/%Y %H:%M")
-                        sesion['fecha_orden'] = fecha_obj.isoformat()
-                    else:
-                        sesion['fecha_formateada'] = 'Fecha no disponible'
-                        sesion['fecha_orden'] = ''
-                except (ValueError, KeyError):
-                    sesion['fecha_formateada'] = sesion['fecha_hora'] or 'Fecha no disponible'
-                    sesion['fecha_orden'] = ''
-                
-                # Calcular estrellas
-                if sesion['estado'] == 'Completada' and sesion['calificacion_dada'] > 0:
-                    sesion['estrellas'] = '★' * int(sesion['calificacion_dada'])
+        formulario = PerfilForm(request.POST)
+        if formulario.is_valid():
+            valores = formulario.cleaned_data
+            cuenta = perfil.usuario
+            cuenta.nombre = valores['nombre']
+            if 'apellido' in request.POST:
+                cuenta.apellido = valores['apellido']
+            cuenta.correo = UsuarioPersonalizado.objects.normalize_email(valores['email']).lower()
+            if UsuarioPersonalizado.objects.exclude(pk=cuenta.pk).filter(correo__iexact=cuenta.correo).exists():
+                formulario.add_error('email', 'Ya existe una cuenta con este correo.')
+            else:
+                if tipo == 'estudiante':
+                    perfil.nivel_academico = valores['nivel_academico']
+                    perfil.materias_interes = json.dumps(lista_materias(request.POST.getlist('materias_interes')))
+                    campos = ['nivel_academico', 'materias_interes']
                 else:
-                    sesion['estrellas'] = ''
-                
-                sesiones_procesadas.append(sesion)
-        
-        # Ordenar por fecha (más reciente primero)
-        sesiones_procesadas.sort(key=lambda x: x.get('fecha_orden', ''), reverse=True)
-        
-        # Calcular estadísticas
-        sesiones_completadas = [s for s in sesiones_procesadas if s['estado'] == 'Completada']
-        promedio = sum(s['calificacion_dada'] for s in sesiones_completadas) / len(sesiones_completadas) if sesiones_completadas else 0
-        
-        return render(request, 'historial_sesiones.html', {
-            'sesiones': sesiones_procesadas,
-            'total_sesiones': len(sesiones_procesadas),
-            'sesiones_completadas': len(sesiones_completadas),
-            'promedio_calificaciones': round(promedio, 1),
-            'filtros': {
-                'materia': materia_filtro,
-                'estudiante': estudiante_filtro,
-                'tutor': tutor_filtro
-            }
+                    perfil.materias_especialidad = json.dumps(lista_materias(request.POST.getlist('materias')))
+                    disponibilidad = {}
+                    for fecha, estado in zip(
+                        request.POST.getlist('disponibilidad_fecha'),
+                        request.POST.getlist('disponibilidad_estado'),
+                    ):
+                        try:
+                            hora = datetime.fromisoformat(fecha)
+                            if hora.tzinfo is not None or estado not in ('libre', 'ocupado'):
+                                raise ValueError
+                            disponibilidad[hora.strftime('%Y-%m-%d %H:%M')] = estado
+                        except ValueError:
+                            formulario.add_error(None, 'Hay un horario de disponibilidad inválido.')
+                    perfil.disponibilidad = json.dumps(disponibilidad)
+                    campos = ['materias_especialidad', 'disponibilidad']
+                    calificacion = request.POST.get('calificacion_promedio')
+                    if es_admin(request.user) and calificacion:
+                        campo = forms.DecimalField(min_value=0, max_value=5, max_digits=3, decimal_places=2)
+                        try:
+                            perfil.calificacion_promedio = campo.clean(calificacion)
+                            campos.append('calificacion_promedio')
+                        except forms.ValidationError as error:
+                            formulario.add_error(None, error)
+                if not formulario.errors:
+                    try:
+                        with transaction.atomic():
+                            cuenta.save(update_fields=['nombre', 'apellido', 'correo'])
+                            perfil.save(update_fields=campos)
+                    except IntegrityError:
+                        formulario.add_error('email', 'No se pudo guardar el correo.')
+                    else:
+                        messages.success(request, 'Perfil actualizado correctamente.')
+                        return redirect(destino)
+        mostrar_errores(request, formulario)
+    return render(request, plantilla, {
+        tipo: datos_perfil(perfil, request.user), 'es_admin': es_admin(request.user),
+    })
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def editar_estudiante(request, id_estudiante):
+    perfil = identificar_perfil(Estudiante, id_estudiante, 'E', 'id_usuario_json')
+    return editar_perfil(request, perfil, 'editar_estudiante.html', 'estudiante', 'estudiantes_perfil')
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def editar_tutor(request, id_tutor):
+    perfil = identificar_perfil(Tutor, id_tutor, 'T', 'id_tutor_json')
+    return editar_perfil(request, perfil, 'editar_tutor.html', 'tutor', 'tutores_perfil')
+
+
+def eliminar_perfil(request, perfil, destino):
+    if perfil is None:
+        messages.error(request, 'Perfil no encontrado.')
+    else:
+        try:
+            perfil.usuario.delete()
+        except (ProtectedError, IntegrityError):
+            messages.error(request, 'Este perfil tiene solicitudes o sesiones asociadas.')
+        else:
+            messages.success(request, 'Perfil eliminado correctamente.')
+    return redirect(destino)
+
+
+@solo_admin
+@require_POST
+def eliminar_estudiante(request, id_estudiante):
+    perfil = identificar_perfil(Estudiante, id_estudiante, 'E', 'id_usuario_json')
+    return eliminar_perfil(request, perfil, 'estudiantes_perfil')
+
+
+@solo_admin
+@require_POST
+def eliminar_tutor(request, id_tutor):
+    perfil = identificar_perfil(Tutor, id_tutor, 'T', 'id_tutor_json')
+    return eliminar_perfil(request, perfil, 'tutores_perfil')
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def solicitar_tutoria(request):
+    administrador = es_admin(request.user)
+    estudiante = Estudiante.objects.filter(usuario=request.user).first()
+    if not administrador and estudiante is None:
+        raise PermissionDenied
+
+    if request.method == 'POST':
+        formulario = SolicitudForm(request.POST)
+        if formulario.is_valid():
+            campos = formulario.cleaned_data
+            if administrador and campos['id_estudiante']:
+                estudiante = identificar_perfil(Estudiante, campos['id_estudiante'], 'E', 'id_usuario_json')
+            if estudiante is None:
+                formulario.add_error('id_estudiante', 'Estudiante no encontrado.')
+            elif campos['fecha_hora_preferida'] <= timezone.now():
+                formulario.add_error('fecha_hora_preferida', 'Selecciona un horario futuro.')
+            else:
+                Solicitud.objects.create(
+                    id_solicitud_json=f'SOL_{uuid4().hex}', estudiante=estudiante,
+                    materia=campos['materia'], fecha_hora_preferida=campos['fecha_hora_preferida'],
+                )
+                messages.success(request, 'Solicitud registrada correctamente.')
+                return redirect('listar_solicitudes')
+        mostrar_errores(request, formulario)
+    return render(request, 'solicitud_tutoria.html', {
+        'es_admin': administrador, 'estudiante': estudiante, 'valores': request.POST,
+    })
+
+
+@login_required
+def listar_solicitudes(request):
+    solicitudes = Solicitud.objects.select_related('estudiante').order_by('-fecha_creacion', '-pk')
+    if not es_admin(request.user):
+        solicitudes = solicitudes.filter(estudiante__usuario=request.user)
+    return render(request, 'ver_solicitudes.html', {
+        'solicitudes': solicitudes, 'es_admin': es_admin(request.user),
+    })
+
+
+@solo_admin
+@require_POST
+def asignar_tutoria_manual(request):
+    solicitud_id = request.POST.get('solicitud_id', '')
+    if solicitud_id.isascii() and solicitud_id.isdecimal() and len(solicitud_id) <= 10:
+        tutor = asignar_solicitud(int(solicitud_id))
+        if tutor:
+            messages.success(request, f'Tutoría asignada a {tutor.usuario.nombre}.')
+            return redirect('listar_solicitudes')
+    messages.warning(request, 'La solicitud ya fue asignada o no tiene un tutor disponible.')
+    return redirect('listar_solicitudes')
+
+
+@solo_admin
+@require_POST
+def asignar_tutorias_automaticamente(request):
+    pendientes = list(Solicitud.objects.filter(estado='Pendiente').order_by(
+        'fecha_creacion', 'pk'
+    ).values_list('pk', flat=True))
+    exitos = sum(asignar_solicitud(pk) is not None for pk in pendientes)
+    messages.info(request, f'Solicitudes asignadas: {exitos}. Sin asignar: {len(pendientes) - exitos}.')
+    return redirect('listar_solicitudes')
+
+
+@login_required
+def historial_sesiones(request):
+    sesiones = Sesion.objects.select_related('estudiante__usuario', 'tutor__usuario').order_by('-fecha_hora', '-pk')
+    administrador = es_admin(request.user)
+    if not administrador:
+        sesiones = sesiones.filter(Q(estudiante__usuario=request.user) | Q(tutor__usuario=request.user))
+
+    filtros = {filtro: request.GET.get(filtro, '').strip() for filtro in ('materia', 'estudiante', 'tutor')}
+    historial = []
+    calificaciones = []
+    for sesion in sesiones:
+        estudiante = sesion.estudiante.codigo if sesion.estudiante else ''
+        tutor = sesion.tutor.codigo if sesion.tutor else ''
+        nombre_estudiante = (
+            f'{sesion.estudiante.usuario.nombre} {sesion.estudiante.usuario.apellido}'.strip()
+            if sesion.estudiante else ''
+        )
+        nombre_tutor = (
+            f'{sesion.tutor.usuario.nombre} {sesion.tutor.usuario.apellido}'.strip()
+            if sesion.tutor else ''
+        )
+        datos = {
+            'materia': sesion.materia, 'estudiante': f'{estudiante} {nombre_estudiante}',
+            'tutor': f'{tutor} {nombre_tutor}',
+        }
+        if any(normalizar(valor) not in normalizar(datos[campo]) for campo, valor in filtros.items()):
+            continue
+        calificacion = sesion.calificacion_dada
+        if sesion.estado == 'Completada' and calificacion:
+            calificaciones.append(calificacion)
+        historial.append({
+            'id_sesion': sesion.id_sesion_json, 'id_estudiante': estudiante, 'id_tutor': tutor,
+            'materia': sesion.materia, 'estado': sesion.estado, 'comentarios': sesion.comentarios,
+            'nombre_estudiante': nombre_estudiante, 'nombre_tutor': nombre_tutor,
+            'fecha_formateada': (
+                timezone.localtime(sesion.fecha_hora).strftime('%d/%m/%Y %H:%M')
+                if sesion.fecha_hora else 'Fecha no disponible'
+            ),
+            'estrellas': '★' * (calificacion or 0), 'calificacion_dada': calificacion,
+            'puede_completar': administrador or (
+                sesion.estudiante is not None and sesion.estudiante.usuario_id == request.user.pk
+            ),
         })
-
-    except Exception as e:
-        print(f"Error al leer sesiones: {e}")
-        return render(request, 'historial_sesiones.html', {
-            'error': 'Error al leer las sesiones de la base de datos',
-            'sesiones': [],
-            'total_sesiones': 0,
-            'sesiones_completadas': 0,
-            'promedio_calificaciones': 0
-        })
+    return render(request, 'historial_sesiones.html', {
+        'sesiones': historial, 'total_sesiones': len(historial),
+        'sesiones_completadas': sum(sesion['estado'] == 'Completada' for sesion in historial),
+        'promedio_calificaciones': round(sum(calificaciones) / len(calificaciones), 1) if calificaciones else 0,
+        'filtros': filtros,
+    })
 
 
-# La función que se ejecuta cuando se envía el formulario
+@login_required
 @require_POST
 def completar_sesion(request):
-    try:
-        # 1. Obtener los datos del formulario (request.POST)
-        id_sesion = request.POST.get('id_sesion')
-        calificacion_str = request.POST.get('calificacion')
-
-        # 2. Validar los datos recibidos
-        if not id_sesion or not calificacion_str:
-            return redirect('historial_sesiones')
-
-        calificacion = int(calificacion_str)
-        if not (1 <= calificacion <= 5):
-            return redirect('historial_sesiones')
-
-        # 3. Actualizar la sesión en tbl_Sesiones
-        from django.db import connection
-        
-        with connection.cursor() as cursor:
-            # Buscar sesión por id_sesion_json
-            cursor.execute(
-                "SELECT idSesion, estado FROM tbl_Sesiones WHERE id_sesion_json = %s",
-                [id_sesion]
-            )
-            result = cursor.fetchone()
-            
-            if not result:
-                messages.error(request, "Sesión no encontrada.")
-                return redirect('historial_sesiones')
-            
-            idSesion, estado = result
-            
-            # Solo actualizar si está "Confirmada"
-            if estado == 'Confirmada':
-                cursor.execute(
-                    "UPDATE tbl_Sesiones SET estado = %s, calificacion_dada = %s WHERE idSesion = %s",
-                    ['Completada', calificacion, idSesion]
-                )
-                connection.commit()
-                messages.success(request, f"Sesión marcada como completada con calificación {calificacion}.")
-            else:
-                messages.warning(request, f"La sesión no puede ser completada (estado actual: {estado}).")
-
-        # 4. Redirigir al usuario
+    formulario = CalificacionForm(request.POST)
+    if not formulario.is_valid():
+        mostrar_errores(request, formulario)
         return redirect('historial_sesiones')
-
-    except (ValueError, Exception) as e:
-        print(f"Error al completar la sesión: {e}")
-        messages.error(request, "Error al procesar la sesión.")
-        return redirect('historial_sesiones')
-
-
-def salir(request):
-    return redirect('/')
+    campos = formulario.cleaned_data
+    sesiones = Sesion.objects.all()
+    if not es_admin(request.user):
+        sesiones = sesiones.filter(estudiante__usuario=request.user)
+    sesion = get_object_or_404(sesiones, id_sesion_json=campos['id_sesion'])
+    actualizadas = Sesion.objects.filter(pk=sesion.pk, estado='Confirmada').update(
+        estado='Completada', calificacion_dada=campos['calificacion'],
+    )
+    if actualizadas:
+        messages.success(request, 'Sesión completada correctamente.')
+    else:
+        messages.warning(request, 'Solo se pueden completar las sesiones confirmadas.')
+    return redirect('historial_sesiones')

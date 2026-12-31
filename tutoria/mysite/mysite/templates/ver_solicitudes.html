@@ -95,42 +95,40 @@
         <a class="navbar-brand" href="#">🎓 TutorIA Connect Pro</a>
         <div>
             <a href="/home">Inicio</a>
-            <a href="/" class="btn-signup">Cerrar sesión</a>
+            {% include 'salir_form.html' %}
         </div>
     </nav>
 
     <div class="container-main">
         <h1 class="text-center mb-4">Solicitudes de Tutoría</h1>
 
-        {% for message in messages %}
-            <div class="alert {% if message.tags %}alert-{{ message.tags }}{% endif %}" role="alert">
-                {{ message }}
-            </div>
-        {% endfor %}
+        {% include 'mensajes.html' %}
 
         {% for solicitud in solicitudes %}
             <div class="card-solicitud mb-4">
-                <h2>Solicitud de {{ solicitud.id_estudiante }}</h2>
+                <h2>Solicitud de {{ solicitud.estudiante.codigo }}</h2>
                 <p><strong>Materia:</strong> {{ solicitud.materia }}</p>
                 <p><strong>Fecha y hora preferida:</strong> {{ solicitud.fecha_hora_preferida }}</p>
 
+                <p><strong>Estado:</strong> {{ solicitud.estado }}</p>
+                {% if es_admin and solicitud.estado == 'Pendiente' %}
                 <form action="{% url 'asignar_tutoria_manual' %}" method="post" class="mt-3">
                     {% csrf_token %}
-                    <input type="hidden" name="id_estudiante" value="{{ solicitud.id_estudiante }}">
-                    <input type="hidden" name="materia" value="{{ solicitud.materia }}">
-                    <input type="hidden" name="fecha_hora_preferida" value="{{ solicitud.fecha_hora_preferida }}">
+                    <input type="hidden" name="solicitud_id" value="{{ solicitud.pk }}">
                     <button type="submit" class="btn btn-primary">Asignar Tutoría</button>
                 </form>
+                {% endif %}
             </div>
         {% empty %}
             <p class="no-solicitudes">No hay solicitudes registradas.</p>
         {% endfor %}
 
-        <div class="text-center mt-5">
-            <a href="{% url 'asignar_tutorias_automaticamente' %}" class="btn btn-auto-assign">
-                Asignar Tutorías Automáticamente
-            </a>
-        </div>
+        {% if es_admin %}
+        <form class="text-center mt-5" method="post" action="{% url 'asignar_tutorias_automaticamente' %}">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-auto-assign">Asignar Tutorías Automáticamente</button>
+        </form>
+        {% endif %}
         
     </div>
 
