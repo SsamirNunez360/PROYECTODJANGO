@@ -84,6 +84,27 @@
     <div class="container-main">
         <h1>Historial de Sesiones</h1>
         {% include 'mensajes.html' %}
+
+        <form method="get" action="{% url 'historial_sesiones' %}" class="row g-2 align-items-end mb-4">
+            <div class="col-md">
+                <label for="materia" class="form-label">Materia</label>
+                <input type="search" class="form-control" id="materia" name="materia" value="{{ filtros.materia }}">
+            </div>
+            <div class="col-md">
+                <label for="estudiante" class="form-label">Estudiante</label>
+                <input type="search" class="form-control" id="estudiante" name="estudiante" value="{{ filtros.estudiante }}">
+            </div>
+            <div class="col-md">
+                <label for="tutor" class="form-label">Tutor</label>
+                <input type="search" class="form-control" id="tutor" name="tutor" value="{{ filtros.tutor }}">
+            </div>
+            <div class="col-md-auto">
+                <button type="submit" class="btn btn-primary">Filtrar</button>
+                {% if filtros.materia or filtros.estudiante or filtros.tutor %}
+                    <a href="{% url 'historial_sesiones' %}" class="btn btn-outline-secondary">Limpiar</a>
+                {% endif %}
+            </div>
+        </form>
         
         <div class="row mb-4">
             <div class="col-md-6">
@@ -143,7 +164,7 @@
                 <form action="{% url 'completar_sesion' %}" method="post" class="d-inline">
                     {% csrf_token %} <input type="hidden" name="id_sesion" value="{{ sesion.id_sesion }}">
                     <div class="input-group">
-                        <input type="number" name="calificacion" class="form-control form-control-sm" placeholder="Calificación (1-5)" min="1" max="5" required>
+                        <input type="number" name="calificacion" class="form-control form-control-sm" placeholder="Calificación (1-5)" aria-label="Calificación de 1 a 5" min="1" max="5" required>
                         <button type="submit" class="btn btn-primary btn-sm">
                             <i class="bi bi-check-circle-fill"></i> Completar
                         </button>

@@ -1,13 +1,12 @@
 import json
 from datetime import datetime, time, timedelta
 from functools import wraps
-from uuid import uuid4
 
 from django import forms
 from django.contrib import messages
 from django.contrib.auth import authenticate, login as auth_login, logout
 from django.contrib.auth.decorators import login_required
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError, Q
 from django.shortcuts import get_object_or_404, redirect, render
@@ -17,7 +16,9 @@ from django.views.decorators.http import require_http_methods, require_POST
 from usuarios.models import Estudiante, Sesion, Solicitud, Tutor, UsuarioPersonalizado
 
 from .forms import CalificacionForm, PerfilForm, RegistroForm, SolicitudForm
-from .tutorias import asignar_solicitud, horarios, lista_materias, normalizar
+from .tutorias import (
+    asignar_solicitud, horarios, lista_materias, normalizar, promedios_tutores, registrar_solicitud,
+)
 
 
 def es_admin(usuario):
@@ -163,40 +164,58 @@ def registrar_estudiante(request):
 
 @login_required
 def tutores_perfil(request):
-    materia = normalizar(request.GET.get('subject', ''))
+    subject = request.GET.get('subject', '').strip()
+    materia = normalizar(subject)
     fecha = request.GET.get('date', '').strip()
+    ahora = timezone.now()
+    reservas = Sesion.objects.filter(
+        fecha_hora__gt=ahora, estado__in=('Confirmada', 'Completada'), tutor__isnull=False,
+    )
     if fecha:
         try:
-            fecha = datetime.strptime(fecha, '%Y-%m-%d').date().isoformat()
-        except ValueError:
+            dia = datetime.strptime(fecha, '%Y-%m-%d').date()
+            inicio_dia = timezone.make_aware(datetime.combine(dia, time.min))
+            fin_dia = timezone.make_aware(datetime.combine(dia + timedelta(days=1), time.min))
+            # Validar también la conversión a UTC que usa la consulta.
+            inicio_dia.utctimetuple()
+            fin_dia.utctimetuple()
+        except (ValueError, OverflowError):
             messages.error(request, 'Introduce una fecha válida.')
             fecha = ''
-    reservas = {}
-    if fecha:
-        dia = datetime.fromisoformat(fecha).date()
-        inicio_dia = timezone.make_aware(datetime.combine(dia, time.min))
-        fin_dia = timezone.make_aware(datetime.combine(dia + timedelta(days=1), time.min))
-        for tutor_id, inicio in Sesion.objects.filter(
-            fecha_hora__gte=inicio_dia, fecha_hora__lt=fin_dia, estado__in=('Confirmada', 'Completada'),
-            tutor__isnull=False,
-        ).values_list('tutor_id', 'fecha_hora'):
-            reservas.setdefault(tutor_id, set()).add(timezone.localtime(inicio).strftime('%Y-%m-%d %H:%M'))
+        else:
+            fecha = dia.isoformat()
+            reservas = reservas.filter(fecha_hora__gte=inicio_dia, fecha_hora__lt=fin_dia)
+    ocupados = {}
+    for tutor_id, inicio in reservas.values_list('tutor_id', 'fecha_hora'):
+        ocupados.setdefault(tutor_id, set()).add(timezone.localtime(inicio).strftime('%Y-%m-%d %H:%M'))
 
+    administrador = es_admin(request.user)
+    hora_actual = timezone.localtime(ahora).strftime('%Y-%m-%d %H:%M')
+    perfiles = list(Tutor.objects.select_related('usuario').order_by('pk'))
+    promedios = promedios_tutores(perfiles)
     tutores = []
-    for perfil in Tutor.objects.select_related('usuario').order_by('pk'):
+    for perfil in perfiles:
+        activo = perfil.usuario.is_active
+        if not activo and (not administrador or fecha or materia):
+            continue
         tutor = datos_perfil(perfil, request.user)
-        for hora in reservas.get(perfil.pk, ()):
-            tutor['disponibilidad'][hora] = 'ocupado'
         if materia and materia not in map(normalizar, tutor['materias_especialidad']):
             continue
-        if fecha and not any(
-            hora.startswith(fecha + ' ') and estado == 'libre'
-            for hora, estado in tutor['disponibilidad'].items()
-        ):
+        disponibilidad = {
+            hora: estado for hora, estado in tutor['disponibilidad'].items()
+            if hora > hora_actual and (not fecha or hora.startswith(fecha + ' '))
+        }
+        for hora in ocupados.get(perfil.pk, ()):
+            disponibilidad[hora] = 'ocupado'
+        if fecha and 'libre' not in disponibilidad.values():
             continue
+
+        tutor['activo'] = activo
+        tutor['disponibilidad'] = dict(sorted(disponibilidad.items()))
+        tutor['calificacion_promedio'] = promedios.get(perfil.pk, perfil.calificacion_promedio)
         tutores.append(tutor)
     return render(request, 'tutores_perfil.html', {
-        'tutores': tutores, 'subject': request.GET.get('subject', ''), 'es_admin': es_admin(request.user),
+        'tutores': tutores, 'subject': subject, 'fecha': fecha, 'es_admin': administrador,
     })
 
 
@@ -337,15 +356,14 @@ def solicitar_tutoria(request):
                 estudiante = identificar_perfil(Estudiante, campos['id_estudiante'], 'E', 'id_usuario_json')
             if estudiante is None:
                 formulario.add_error('id_estudiante', 'Estudiante no encontrado.')
-            elif campos['fecha_hora_preferida'] <= timezone.now():
-                formulario.add_error('fecha_hora_preferida', 'Selecciona un horario futuro.')
             else:
-                Solicitud.objects.create(
-                    id_solicitud_json=f'SOL_{uuid4().hex}', estudiante=estudiante,
-                    materia=campos['materia'], fecha_hora_preferida=campos['fecha_hora_preferida'],
-                )
-                messages.success(request, 'Solicitud registrada correctamente.')
-                return redirect('listar_solicitudes')
+                try:
+                    registrar_solicitud(estudiante, campos['materia'], campos['fecha_hora_preferida'])
+                except ValidationError as error:
+                    formulario.add_error('fecha_hora_preferida', error)
+                else:
+                    messages.success(request, 'Solicitud registrada correctamente.')
+                    return redirect('listar_solicitudes')
         mostrar_errores(request, formulario)
     return render(request, 'solicitud_tutoria.html', {
         'es_admin': administrador, 'estudiante': estudiante, 'valores': request.POST,
@@ -358,7 +376,7 @@ def listar_solicitudes(request):
     if not es_admin(request.user):
         solicitudes = solicitudes.filter(estudiante__usuario=request.user)
     return render(request, 'ver_solicitudes.html', {
-        'solicitudes': solicitudes, 'es_admin': es_admin(request.user),
+        'solicitudes': solicitudes, 'es_admin': es_admin(request.user), 'ahora': timezone.now(),
     })
 
 
@@ -371,14 +389,16 @@ def asignar_tutoria_manual(request):
         if tutor:
             messages.success(request, f'Tutoría asignada a {tutor.usuario.nombre}.')
             return redirect('listar_solicitudes')
-    messages.warning(request, 'La solicitud ya fue asignada o no tiene un tutor disponible.')
+    messages.warning(request, 'No se pudo asignar. Verifica que siga pendiente, que el horario sea futuro y que haya un tutor disponible.')
     return redirect('listar_solicitudes')
 
 
 @solo_admin
 @require_POST
 def asignar_tutorias_automaticamente(request):
-    pendientes = list(Solicitud.objects.filter(estado='Pendiente').order_by(
+    pendientes = list(Solicitud.objects.filter(
+        estado='Pendiente', fecha_hora_preferida__gt=timezone.now(),
+    ).order_by(
         'fecha_creacion', 'pk'
     ).values_list('pk', flat=True))
     exitos = sum(asignar_solicitud(pk) is not None for pk in pendientes)

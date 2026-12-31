@@ -108,10 +108,14 @@
             <div class="card-solicitud mb-4">
                 <h2>Solicitud de {{ solicitud.estudiante.codigo }}</h2>
                 <p><strong>Materia:</strong> {{ solicitud.materia }}</p>
-                <p><strong>Fecha y hora preferida:</strong> {{ solicitud.fecha_hora_preferida }}</p>
+                <p><strong>Fecha y hora preferida:</strong> {{ solicitud.fecha_hora_preferida|default_if_none:"Sin horario" }}</p>
 
-                <p><strong>Estado:</strong> {{ solicitud.estado }}</p>
-                {% if es_admin and solicitud.estado == 'Pendiente' %}
+                {% if solicitud.estado == 'Pendiente' and solicitud.fecha_hora_preferida <= ahora %}
+                    <p><strong>Estado:</strong> Vencida</p>
+                {% else %}
+                    <p><strong>Estado:</strong> {{ solicitud.estado }}</p>
+                {% endif %}
+                {% if es_admin and solicitud.estado == 'Pendiente' and solicitud.fecha_hora_preferida > ahora %}
                 <form action="{% url 'asignar_tutoria_manual' %}" method="post" class="mt-3">
                     {% csrf_token %}
                     <input type="hidden" name="solicitud_id" value="{{ solicitud.pk }}">

@@ -16,7 +16,7 @@ DJANGO_DEBUG=1 .venv/bin/python tutoria/mysite/manage.py createsuperuser
 
 Abre [TutorIA Connect Pro](http://localhost:8000/).
 
-Estudiantes y tutores pueden crear sus cuentas desde la web. La administración se asigna con `createsuperuser`. Para que una solicitud se pueda asignar, un tutor debe tener la materia solicitada y agregar la fecha y hora como libre desde su perfil.
+Estudiantes y tutores pueden crear sus cuentas desde la web. La administración se asigna con `createsuperuser`. Para asignar una solicitud, el tutor debe tener una cuenta activa, enseñar la materia y tener disponible el horario. Cuando hay varios tutores disponibles, la asignación da prioridad al promedio de las sesiones completadas y usa la calificación inicial si todavía no hay evaluaciones.
 
 Las pruebas crean una base separada con el prefijo `test_`. Usa una cuenta de desarrollo con permisos para crearla y eliminarla.
 

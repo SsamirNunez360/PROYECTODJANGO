@@ -1,12 +1,18 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.test import Client, TestCase, override_settings
+from django.db import connections
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+
+from mysite.tutorias import registrar_solicitud
 
 from .models import Estudiante, Sesion, Solicitud, Tutor, UsuarioPersonalizado
 
@@ -179,6 +185,77 @@ class FlujosTutoriaTests(TestCase):
         self.assertRedirects(self.client.post(url), reverse('estudiantes_perfil'))
         self.assertFalse(UsuarioPersonalizado.objects.filter(pk=self.cuenta.pk).exists())
 
+    def test_solicitud_repetida_y_horario_reservado(self):
+        solicitud = self.solicitar('  Matemáticas  ')
+        datos = {
+            'materia': 'matematicas',
+            'fecha_hora_preferida': self.hora.strftime('%Y-%m-%dT%H:%M:%S'),
+        }
+        respuesta = self.client.post(reverse('solicitud_tutoria'), datos)
+        self.assertContains(respuesta, 'Ya hay una solicitud pendiente')
+        self.assertEqual(Solicitud.objects.count(), 1)
+
+        Sesion.objects.create(
+            id_sesion_json='hora-reservada', estudiante=self.estudiante,
+            tutor=self.tutor, materia=solicitud.materia,
+            fecha_hora=self.hora + timedelta(seconds=10),
+        )
+        respuesta = self.client.post(reverse('solicitud_tutoria'), datos)
+        self.assertContains(respuesta, 'ya tiene una tutoría en este horario')
+        self.assertEqual(Solicitud.objects.count(), 1)
+
+    def test_no_ofrece_tutores_inactivos_ni_asigna_solicitudes_vencidas(self):
+        solicitud = self.solicitar()
+        self.cuenta_tutor.is_active_db = '0'
+        self.cuenta_tutor.save(update_fields=['is_active_db'])
+        self.assertNotContains(self.client.get(reverse('tutores_perfil')), 'Daniel Lago')
+        self.client.force_login(self.admin)
+        url = reverse('asignar_tutoria_manual')
+        self.client.post(url, {'solicitud_id': solicitud.pk})
+        self.assertFalse(Sesion.objects.exists())
+
+        self.cuenta_tutor.is_active_db = '1'
+        self.cuenta_tutor.save(update_fields=['is_active_db'])
+        pasado = self.hora - timedelta(days=3)
+        self.tutor.disponibilidad = json.dumps({pasado.strftime('%Y-%m-%d %H:%M'): 'libre'})
+        self.tutor.save(update_fields=['disponibilidad'])
+        solicitud.fecha_hora_preferida = pasado
+        solicitud.save(update_fields=['fecha_hora_preferida'])
+        self.assertContains(self.client.get(reverse('listar_solicitudes')), 'Vencida')
+        self.client.post(url, {'solicitud_id': solicitud.pk})
+        self.client.post(reverse('asignar_tutorias_automaticamente'))
+        self.assertFalse(Sesion.objects.exists())
+
+    def test_promedio_real_se_muestra_y_tiene_prioridad_al_asignar(self):
+        solicitud = self.solicitar()
+        otra_cuenta = UsuarioPersonalizado.objects.create_user(
+            'candidato@example.test', self.password, nombre='Marta', apellido='León', tipo='Tutor',
+        )
+        otro_tutor = Tutor.objects.create(
+            usuario=otra_cuenta, materias_especialidad='["Matemáticas"]',
+            disponibilidad=self.tutor.disponibilidad, calificacion_promedio=3,
+        )
+        self.tutor.calificacion_promedio = 5
+        self.tutor.save(update_fields=['calificacion_promedio'])
+        for tutor, calificacion, estado, codigo in (
+            (self.tutor, 2, 'Completada', 'baja1'),
+            (self.tutor, 3, 'Completada', 'baja2'),
+            (self.tutor, 5, 'Cancelada', 'cancelada'),
+            (otro_tutor, 4, 'Completada', 'alta'),
+        ):
+            Sesion.objects.create(
+                id_sesion_json=codigo, estudiante=self.estudiante, tutor=tutor,
+                materia='Matemáticas', fecha_hora=self.hora - timedelta(days=3),
+                estado=estado, calificacion_dada=calificacion,
+            )
+        respuesta = self.client.get(reverse('tutores_perfil'), {'subject': 'matematicas'})
+        promedios = {tutor['nombre']: tutor['calificacion_promedio'] for tutor in respuesta.context['tutores']}
+        self.assertEqual(promedios, {'Daniel Lago': 2.5, 'Marta León': 4})
+        self.assertContains(respuesta, 'name="subject" class="form-control" value="matematicas"')
+        self.client.force_login(self.admin)
+        self.client.post(reverse('asignar_tutoria_manual'), {'solicitud_id': solicitud.pk})
+        self.assertEqual(Sesion.objects.get(fecha_hora=self.hora).tutor, otro_tutor)
+
     def test_importar_sin_crear_duplicados_ni_contrasenas_predeterminadas(self):
         with TemporaryDirectory() as carpeta:
             ruta = Path(carpeta) / 'estudiantes.json'
@@ -191,3 +268,27 @@ class FlujosTutoriaTests(TestCase):
         cuenta = UsuarioPersonalizado.objects.get(correo='lia@example.test')
         self.assertFalse(cuenta.has_usable_password())
         self.assertEqual(Estudiante.objects.get(usuario=cuenta).codigo, 'E-OTRO')
+
+
+class SolicitudesConcurrentesTests(TransactionTestCase):
+    def test_dos_envios_simultaneos_crean_una_sola_solicitud(self):
+        cuenta = UsuarioPersonalizado.objects.create_user('concurrente@example.test', tipo='Estudiante')
+        estudiante = Estudiante.objects.create(usuario=cuenta)
+        fecha = timezone.now().replace(second=0, microsecond=0) + timedelta(days=1)
+        barrera = Barrier(2, timeout=10)
+
+        def enviar(materia):
+            try:
+                barrera.wait()
+                registrar_solicitud(estudiante, materia, fecha)
+            except ValidationError as error:
+                self.assertIn('Ya hay una solicitud pendiente', error.messages[0])
+                return False
+            finally:
+                connections.close_all()
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as ejecutor:
+            resultados = list(ejecutor.map(enviar, ['Matemáticas', 'matematicas']))
+        self.assertEqual(sorted(resultados), [False, True])
+        self.assertEqual(Solicitud.objects.filter(estudiante=estudiante).count(), 1)
