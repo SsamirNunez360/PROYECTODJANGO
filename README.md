@@ -4,7 +4,7 @@ Aplicación Django para registrar estudiantes y tutores, solicitar y asignar tut
 
 ## Desarrollo local
 
-Con Python 3.12:
+Usa Python 3.12 y crea una base de desarrollo en MariaDB o MySQL. Configura `DJANGO_DB_NAME`, `DJANGO_DB_USER` y `DJANGO_DB_PASSWORD` en tu entorno antes de iniciar Django. Si el servidor usa otro host o puerto, configura `DJANGO_DB_HOST` y `DJANGO_DB_PORT`.
 
 ```sh
 python3.12 -m venv .venv
@@ -14,9 +14,11 @@ DJANGO_DEBUG=1 .venv/bin/python tutoria/mysite/manage.py createsuperuser
 ./iniciar_servidor.sh
 ```
 
-Abre [TutorIA Connect Pro](http://localhost:8000/). SQLite guarda los datos de desarrollo en `tutoria/mysite/local.sqlite3`. Puedes usar `DJANGO_SQLITE_PATH` para elegir otro archivo.
+Abre [TutorIA Connect Pro](http://localhost:8000/).
 
 Estudiantes y tutores pueden crear sus cuentas desde la web. La administración se asigna con `createsuperuser`. Para que una solicitud se pueda asignar, un tutor debe tener la materia solicitada y agregar la fecha y hora como libre desde su perfil.
+
+Las pruebas crean una base separada con el prefijo `test_`. Usa una cuenta de desarrollo con permisos para crearla y eliminarla.
 
 ```sh
 DJANGO_DEBUG=1 .venv/bin/python tutoria/mysite/manage.py check

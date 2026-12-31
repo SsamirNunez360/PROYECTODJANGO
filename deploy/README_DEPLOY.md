@@ -1,6 +1,6 @@
 # Configuración con MariaDB o MySQL
 
-Instala las dependencias de `requirements-mysql.txt` en el entorno virtual. El paquete `mysqlclient` requiere las bibliotecas de desarrollo del cliente y `pkg-config` si debe compilarse.
+Instala las dependencias de `requirements.txt` en el entorno virtual. El paquete `mysqlclient` requiere las bibliotecas de desarrollo del cliente y `pkg-config` si debe compilarse.
 
 Configura estas variables en el entorno del proceso Django y de los comandos de gestión:
 
@@ -10,7 +10,7 @@ Configura estas variables en el entorno del proceso Django y de los comandos de 
 | `DJANGO_ALLOWED_HOSTS` | Dominios autorizados separados por comas |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | Orígenes HTTPS separados por comas si la topología los requiere |
 | `DJANGO_DB_NAME`, `DJANGO_DB_USER`, `DJANGO_DB_PASSWORD` | Datos de conexión a la base existente o nueva |
-| `DJANGO_DB_HOST`, `DJANGO_DB_PORT` | Servidor y puerto, con valores predeterminados `localhost` y `3306` |
+| `DJANGO_DB_HOST`, `DJANGO_DB_PORT` | Servidor y puerto, con valores predeterminados `localhost` y `3306`. Para un socket Unix, usa su ruta absoluta en `DJANGO_DB_HOST`. |
 | `DJANGO_DB_TIME_ZONE` | Usa `America/Tegucigalpa` si los campos de fecha existentes contienen horas locales. Omítela si contienen UTC o la base está vacía. |
 
 En producción, la configuración predeterminada requiere HTTPS y configura las cookies de sesión y CSRF para HTTPS. Si el TLS termina en un proxy, conserva la indicación HTTPS mediante la configuración de tu servidor WSGI.

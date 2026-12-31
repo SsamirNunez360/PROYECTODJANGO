@@ -62,29 +62,27 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'mysite.wsgi.application'
 
-if os.getenv('DJANGO_DB_NAME'):
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.mysql',
-            'NAME': os.environ['DJANGO_DB_NAME'],
-            'USER': os.environ['DJANGO_DB_USER'],
-            'PASSWORD': os.environ['DJANGO_DB_PASSWORD'],
-            'HOST': os.getenv('DJANGO_DB_HOST', 'localhost'),
-            'PORT': os.getenv('DJANGO_DB_PORT', '3306'),
-            'OPTIONS': {'charset': 'utf8mb4'},
-            'TIME_ZONE': os.getenv('DJANGO_DB_TIME_ZONE') or None,
-        }
+DB_NAME = os.getenv('DJANGO_DB_NAME')
+DB_USER = os.getenv('DJANGO_DB_USER')
+DB_PASSWORD = os.getenv('DJANGO_DB_PASSWORD')
+
+if not DB_NAME or not DB_USER or DB_PASSWORD is None:
+    raise ImproperlyConfigured(
+        'Configura DJANGO_DB_NAME, DJANGO_DB_USER y DJANGO_DB_PASSWORD para conectar a MariaDB o MySQL.'
+    )
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.mysql',
+        'NAME': DB_NAME,
+        'USER': DB_USER,
+        'PASSWORD': DB_PASSWORD,
+        'HOST': os.getenv('DJANGO_DB_HOST', 'localhost'),
+        'PORT': os.getenv('DJANGO_DB_PORT', '3306'),
+        'OPTIONS': {'charset': 'utf8mb4'},
+        'TIME_ZONE': os.getenv('DJANGO_DB_TIME_ZONE') or None,
     }
-elif DEBUG:
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': os.getenv('DJANGO_SQLITE_PATH', BASE_DIR / 'local.sqlite3'),
-            'OPTIONS': {'transaction_mode': 'IMMEDIATE'},
-        }
-    }
-else:
-    raise ImproperlyConfigured('Define DJANGO_DB_NAME, DJANGO_DB_USER y DJANGO_DB_PASSWORD.')
+}
 
 # Password validation
 # https://docs.djangoproject.com/en/5.1/ref/settings/#auth-password-validators
